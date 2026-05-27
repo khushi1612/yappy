@@ -144,9 +144,21 @@ struct PopoverView: View {
 
     private var transcriptsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Recent transcripts")
-                .font(.system(size: 11, weight: .semibold))
+            HStack {
+                Text("Recent transcripts")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    openTranscriptsFolder()
+                } label: {
+                    Label("Open folder", systemImage: "folder")
+                        .font(.system(size: 10))
+                }
+                .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
+                .help("Open transcripts folder in Finder")
+            }
             if state.transcripts.isEmpty {
                 Text("Nothing recorded yet.")
                     .font(.system(size: 11))
@@ -212,6 +224,13 @@ struct PopoverView: View {
                 .padding(.top, 6)
             }
         }
+    }
+
+    private func openTranscriptsFolder() {
+        let dir = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Yappy/Transcripts")
+        NSWorkspace.shared.open(dir)
     }
 
     private func transcriptSubtitle(_ t: Transcript) -> String {
