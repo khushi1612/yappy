@@ -1,198 +1,206 @@
 # Yappy
 
-A tiny menu bar app for macOS that transcribes your meetings locally with Whisper. No cloud, no notes, no AI summaries — just one-click recording and a copyable English transcript.
+A native macOS menu-bar app that transcribes your meetings locally using Whisper. No cloud, no AI summaries — one button to record, a speaker-tagged transcript you can copy, and an upcoming-meetings list pulled straight from your Mac Calendar.
 
-Inspired by Granola, scoped down to the bits you actually wanted: a button, background recording, a transcript you can copy, and an upcoming-meetings list pulled from your Mac Calendar.
+Inspired by Granola, deliberately scoped down: capture audio, transcribe on-device, store encrypted, done.
+
+---
 
 ## What it does
 
-- Lives in the menu bar (no Dock icon).
-- One button to start / stop recording.
-- Captures **system audio** (everyone on the Zoom / Meet / Teams call) **plus your microphone**, mixed into a single 16 kHz mono WAV.
-- Transcribes locally on-device using [WhisperKit](https://github.com/argmaxinc/WhisperKit) with the `openai_whisper-small.en` model. The model auto-downloads on first use and runs on the Apple Neural Engine.
-- Shows your next 12 hours of meetings (any event with a Zoom / Meet / Teams link in the title, location, URL, or notes) and lets you click **Join & record** to open the meeting and start capturing in one go.
-- Saves transcripts to `~/Library/Application Support/Yappy/Transcripts/` and a one-click **Copy** in the detail window puts the English text on your clipboard.
+- Lives in the menu bar — no Dock icon.
+- Shows the next upcoming meeting and a live countdown right in the menu bar (e.g. *Design sync… in 12m*).
+- One button to start / stop recording. Close the popover and it keeps recording in the background.
+- Captures **system audio** (everyone on the call) and **your microphone** simultaneously.
+- Transcribes entirely on-device using [WhisperKit](https://github.com/argmaxinc/WhisperKit) with the `openai_whisper-small.en` model — runs on the Apple Neural Engine, no GPU needed.
+- Tags each segment as **You** (your mic) or **Others** (system audio) for basic speaker separation.
+- Reads upcoming meetings from macOS Calendar (which syncs your Google / Outlook account). Shows a **Join & record** button that opens the meeting URL and starts recording in one click.
+- Stores all transcripts AES-256-GCM encrypted on disk.
+- Transcripts are editable — you can rename any transcript title directly in the detail window.
 
-> Note: the plan said `whisper.cpp`. WhisperKit is the modern Swift-native equivalent — same Whisper models running locally, same outcome, much cleaner integration.
+---
 
 ## Requirements
 
-- macOS 14 (Sonoma) or newer. Tested on macOS 26.4.
-- Apple Silicon recommended. Intel works but transcription is slower.
-- Xcode Command Line Tools. **Full Xcode is not required.**
-- Homebrew is optional (only needed if you want the model pre-download script).
-- About 600 MB of disk for the Whisper model on first run.
+- **macOS 14 (Sonoma) or newer.** Tested on macOS 26.4 (Tahoe).
+- **Apple Silicon recommended.** Intel works but transcription is significantly slower.
+- **Xcode Command Line Tools** — full Xcode is not required.
+  ```sh
+  xcode-select --install
+  ```
+- About **600 MB of free disk** for the WhisperKit model (auto-downloaded on first transcription).
 
-## Install and build
+---
+
+## Getting started (first time from git)
+
+### 1. Clone the repo
 
 ```sh
+git clone https://github.com/<username>/Yappy.git ~/Yappy
 cd ~/Yappy
+```
+
+### 2. Build the app
+
+```sh
 ./build.sh
 ```
 
-That:
+The first build fetches WhisperKit and its dependencies — allow **2–4 minutes**. Subsequent builds are incremental and take under 30 seconds.
 
-1. runs `swift build -c release` (the first build pulls WhisperKit and takes 2–4 minutes);
-2. assembles `Yappy.app/` next to `build.sh`;
-3. ad-hoc codesigns the bundle so macOS will let it ask for permissions.
+`build.sh` produces `Yappy.app` in the project root.
 
-Then either:
+### 3. Install and launch
 
 ```sh
-open Yappy.app
-```
-
-…or move it to `/Applications` so you can launch it from Spotlight, Launchpad, or Finder like any other Mac app — no terminal needed:
-
-```sh
-cp -R ~/Yappy/Yappy.app /Applications/
+cp -R Yappy.app /Applications/
 open /Applications/Yappy.app
 ```
 
-After that, ⌘+Space → type "Meeting" → hit return launches it. Drag the Finder icon to the Dock if you want one-click access. (Note: while running, Yappy lives in the menu bar, not the Dock — that's by design for a glanceable transcription tool.)
+A menu bar icon appears. You're ready.
 
-A microphone icon appears in your menu bar.
+> **Optional — launch at login:** System Settings → General → Login Items → click **+** → select `Yappy.app`.
 
-### Auto-launch at login (optional)
+---
 
-System Settings → General → Login Items & Extensions → click **+** → pick `Yappy.app`. It'll start in the menu bar every time you log in.
+## Permissions setup (important — read before clicking Start)
 
-## First-run permissions
+Yappy needs three macOS permissions. They are requested automatically, but Screen Recording has a quirk that trips everyone up on the first run.
 
-macOS will ask for three permissions, in this order. **Grant all three.**
+### Microphone
 
-1. **Microphone** — prompted the first time you click *Start recording*.
-2. **Screen Recording** — also prompted on first record. macOS requires this even when you only want system audio. **You will need to relaunch Yappy after granting it** (System Settings → Privacy & Security → Screen Recording → toggle Yappy on, quit and reopen).
-3. **Calendar (Full Access)** — prompted the first time you open the popover. If denied, the upcoming-meetings section will be empty but everything else still works.
+Granted the first time you click **Start recording**. Click Allow in the system prompt. No relaunch needed.
 
-If you ever miss a prompt or change your mind: System Settings → Privacy & Security has a panel for each.
+### Screen Recording
+
+Also prompted on first record. macOS requires Screen Recording even when you only want system audio (this is a ScreenCaptureKit requirement).
+
+**After granting Screen Recording you must quit and relaunch Yappy.** The permission only takes effect in a new process. Steps:
+
+1. Click **Start recording** — macOS prompts for Screen Recording.
+2. Go to **System Settings → Privacy & Security → Screen Recording** and toggle Yappy on.
+3. **Quit Yappy** (click the menu bar icon → Quit, or ⌘Q).
+4. **Reopen** `Yappy.app`.
+5. Click **Start recording** again — it should work now.
+
+### Calendar (Full Access)
+
+Prompted the first time you open the popover. If you skip it, the *Today's meetings* section stays empty but everything else works. Grant it from **System Settings → Privacy & Security → Calendars** at any time.
+
+---
+
+## If you get stuck in a permission loop
+
+Every time Yappy is rebuilt and reinstalled, macOS invalidates the previous permission grants (because ad-hoc signing produces a new binary hash each time). The symptom: you go to System Settings, Yappy already appears toggled on, but it keeps prompting. The fix is to wipe the permissions and re-grant from scratch:
+
+```sh
+killall Yappy 2>/dev/null
+tccutil reset ScreenCapture com.local.yappy
+tccutil reset Microphone com.local.yappy
+open /Applications/Yappy.app
+```
+
+Then follow the permissions steps above again.
+
+---
+
+## Connecting your Google Calendar
+
+Yappy reads through macOS Calendar — there is no in-app Google sign-in and Yappy never sees your Google password.
+
+1. **System Settings → Internet Accounts → Add Account → Google.**
+2. Sign in and make sure **Calendars** is toggled on.
+3. Open the macOS **Calendar** app once to confirm your events sync.
+4. Back in Yappy, click the refresh icon (↺) next to *Today's meetings*.
+
+Events with a Zoom, Google Meet, or Microsoft Teams link in the title, location, URL, or notes field will show a **Join & record** button. All other events show a plain **Record** button.
+
+---
 
 ## Daily use
 
-- Click the menu bar icon → **Start recording**. Close the popover; recording continues in the background.
-- The icon turns into a red record dot while recording.
-- Click the icon again → **Stop recording**. The icon switches to a waveform while transcription runs (roughly 5× realtime on Apple Silicon, so a 10-minute call takes ~2 minutes).
-- When done, the new transcript appears at the top of *Recent transcripts*. Click it to open a window with **Copy**.
+| What you want | How |
+| --- | --- |
+| Start recording | Click the menu bar icon → **Start recording** |
+| Stop and transcribe | Click the icon → **Stop recording** |
+| See a transcript | Click the icon → click any row under *Recent transcripts* |
+| Copy a transcript to clipboard | Click the copy icon on any row, or open the detail view → **Copy** |
+| Rename a transcript | Open the detail view → click the title and type a new name → press Return |
+| Join a meeting and record | Click **Join & record** next to an upcoming meeting |
+| Delete a transcript | Open the detail view → right-click in the title area (not yet implemented) |
 
-### Connecting your Google Calendar
+While transcribing, the menu bar icon pulses. When done, a small toast appears below the icon confirming completion.
 
-There is no in-app Google sign-in by design — Yappy never gets your Google credentials. Instead, it reads through macOS Calendar, which already knows how to talk to Google securely. If the *Upcoming meetings* section is empty, you almost certainly haven't connected your Google account to the Mac yet. One-time setup:
-
-1. Open **System Settings** → **Internet Accounts** (on older macOS: System Preferences → Internet Accounts).
-2. Click **Add Account…** → **Google**.
-3. Sign in with your work / personal Google account in the browser sheet that appears.
-4. When asked which apps to enable, **make sure "Calendars" is on** (Mail / Contacts / Notes are optional).
-5. Open the macOS **Calendar** app once and confirm your Google events appear.
-6. Back in Yappy, click the refresh icon next to *Upcoming meetings*. Events with a Zoom / Meet / Teams link in the title, location, URL, or notes will show up with a **Join & record** button.
-
-If Calendar permission was denied: System Settings → Privacy & Security → Calendars → toggle Yappy on, then refresh again.
-
-## File layout
-
-```
-~/Library/Application Support/Yappy/
-├── Recordings/              # raw mix WAV — auto-deleted after transcription
-├── Transcripts/
-│   └── transcripts.enc      # AES-256-GCM ciphertext, key in your Keychain
-└── Models/                  # WhisperKit caches CoreML models here
-```
-
-The `Recordings/` directory will normally be empty. A mix WAV only exists for the few seconds between "Stop recording" and the end of transcription, then it is deleted. If transcription fails, the WAV stays so you can retry — feel free to delete it manually.
+---
 
 ## Privacy and encryption
 
-Yappy is designed so that **only your logged-in user account on this Mac can read your transcripts.** Specifically:
+Everything stays on your Mac.
 
-- **No cloud transcription.** Audio is transcribed locally with WhisperKit. Nothing about the meeting content is sent over the network.
-- **Encrypted at rest.** Transcripts are encrypted with AES-256-GCM. The 256-bit key is generated on first launch and stored in the **macOS Keychain** with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. On Apple Silicon, that key sits in the Secure Enclave; it never leaves this Mac, never syncs to iCloud, and other apps cannot read it without your login password.
-- **Audio is wiped automatically.** The raw mic/system/mix WAV files are deleted as soon as transcription succeeds. Only the encrypted text remains.
-- **Storage is hardened.** The `Transcripts/` and `Recordings/` directories are `chmod 700` (owner-only), excluded from Spotlight indexing (so transcripts never appear in search results), and excluded from Time Machine and iCloud backups (so they don't leave your machine in a backup).
-- **The only network call** the app makes is the one-time WhisperKit model download from Hugging Face on first transcription. That request fetches a public model file; nothing about your meetings is sent.
+- **No cloud transcription.** Audio is processed entirely on-device by WhisperKit.
+- **Encrypted at rest.** Transcripts are encrypted with AES-256-GCM (CryptoKit). The 256-bit key is stored in a file at `~/Library/Application Support/Yappy/Transcripts/.key.bin` (mode 600, excluded from backups).
+- **Audio wiped automatically.** The raw mic, system, and mix WAV files are deleted as soon as transcription succeeds. Only the encrypted text remains.
+- **Storage hardened.** `Transcripts/` and `Recordings/` directories are `chmod 700`, excluded from Spotlight, Time Machine, and iCloud.
+- **One network call.** The only outbound request is the one-time WhisperKit model download from Hugging Face on first transcription. Nothing about your meetings leaves the device.
 
-### What this protects against
+### Reset everything
 
-- Another local app trying to read transcripts off disk: ciphertext only, key is gatekept by Keychain ACL.
-- A backup of this Mac being restored elsewhere: `transcripts.enc` is excluded from Time Machine and iCloud.
-- Spotlight surfacing transcript text in search results: indexing is disabled for the directory.
-- The Mac being stolen and powered off: FileVault (which you should have enabled) encrypts the whole disk including the Keychain.
-
-### What this does **not** protect against
-
-- An app you grant **Full Disk Access** to (e.g. backup software, some antivirus). Such an app could still read the ciphertext, but it cannot decrypt it without the Keychain key.
-- A logged-in attacker on this Mac who knows your account password — they can unlock the Keychain like you can.
-- Whatever sync the host of the Zoom/Meet/Teams meeting itself is doing on their side. We only control your local copy.
-
-### Resetting the encryption key
-
-If you ever want a clean start (or believe the key is compromised), delete the Keychain entry **and** the encrypted store:
+To wipe all transcripts and start fresh:
 
 ```sh
-security delete-generic-password -s com.local.yappy -a transcript-key-v1
 rm -rf "$HOME/Library/Application Support/Yappy/Transcripts"
 ```
 
-The next launch will create a fresh key and a fresh empty store. **Existing transcripts cannot be recovered after the key is deleted** — that's the whole point.
+The next launch generates a new encryption key and an empty store. Deleted transcripts cannot be recovered.
 
-## Swapping the app icon
+---
 
-The current icon is a placeholder (red rounded square + mic glyph) generated by `Scripts/make-icon.swift`. To use your own:
+## Troubleshooting
 
-- Easiest: replace the 10 PNGs inside `AppIcon.iconset/` with your own at the same filenames and pixel dimensions, then run `iconutil -c icns AppIcon.iconset -o Resources/AppIcon.icns && ./build.sh`.
-- Or edit `Scripts/make-icon.swift` and re-run it.
+| Symptom | Fix |
+|---|---|
+| Build hangs at "Computing version…" | First build only — WhisperKit's deps are large. Give it 5 minutes. |
+| Recording starts but transcript is empty | Screen Recording was granted after this session started. Quit and relaunch Yappy. |
+| Permission prompt loops even though toggle is ON | Run the `tccutil reset` commands in the *Permission loop* section above. |
+| Calendar list is empty | Make sure your Google account is connected in System Settings → Internet Accounts and that Calendar access is granted. Click the ↺ refresh icon. |
+| Transcription is very slow | `small.en` needs the Apple Neural Engine. On Intel, change the model name to `openai_whisper-tiny.en` in `Sources/Yappy/Services/Transcriber.swift`. |
+| Menu bar icon is very faint | The icon is a template image; it renders white on dark menu bars and black on light ones — this is correct behavior. |
 
-If you bought a stock icon (123rf or similar), use the licensed source PNG and resize it to all 10 sizes — `sips` is built into macOS:
-
-```sh
-for s in 16 32 64 128 256 512 1024; do
-    sips -z $s $s your-icon-1024.png --out AppIcon.iconset/icon_${s}x${s}.png
-done
-# then duplicate the @2x variants and run iconutil
-```
-
-A note on stock images: most stock-photo sites (123rf included) require a paid license before you can use the image. The watermarked preview is **not** licensed for redistribution, even bundled inside an app you only run yourself. Make sure you've purchased before substituting.
-
-## Pre-downloading the Whisper model (optional)
-
-WhisperKit downloads the model lazily on first transcription. If you'd rather warm it up before your first meeting:
-
-```sh
-./Scripts/download-model.sh
-```
-
-That git-clones the small.en CoreML bundle (~466 MB) into the cache directory.
-
-## Limitations
-
-- No real-time / streaming transcript — the text shows up after you stop. Whisper is run as a single batch pass for simplicity and accuracy.
-- No speaker labels (who-said-what). Whisper alone doesn't do diarization.
-- English only by design (the `small.en` model). Swap the model name in `Sources/Yappy/Services/Transcriber.swift` if you want multilingual.
-- Ad-hoc signing means the app only runs on this Mac. Distributing to other machines would require a Developer ID.
-- ScreenCaptureKit on macOS 26 occasionally needs a relaunch after the first Screen Recording grant. If recording fails silently, quit and reopen the app.
+---
 
 ## Project layout
 
 ```
 Yappy/
-├── Package.swift
-├── build.sh
+├── Package.swift                  # SPM manifest — WhisperKit dependency
+├── Package.resolved               # Locked dependency versions
+├── build.sh                       # Build + assemble + ad-hoc codesign
+├── install.sh                     # Copy to /Applications + launch
 ├── Resources/
-│   ├── Info.plist
-│   └── Yappy.entitlements
+│   ├── Info.plist                 # Bundle metadata + permission strings
+│   ├── Yappy.entitlements         # Mic, calendar, network, file access
+│   ├── AppIcon.icns               # Finder / Dock / Spotlight icon
+│   └── MenuBarIcon.png            # Menu bar template icon (disk-cutout style)
+├── AppIcon.iconset/               # 10-size PNG source for AppIcon.icns
 ├── Scripts/
-│   └── download-model.sh
+│   ├── make-menubar-icon.swift    # Generates MenuBarIcon.png from source PNG
+│   ├── make-icon.swift            # Generates placeholder app icon
+│   └── download-model.sh         # Optional: pre-download WhisperKit model
 └── Sources/Yappy/
-    ├── YappyApp.swift     # @main + NSStatusItem + popover lifecycle
-    ├── AppState.swift             # observable state machine
-    ├── Models/                    # Recording, Transcript, Meeting
-    ├── Services/                  # AudioRecorder, Transcriber, CalendarService, TranscriptStore
+    ├── YappyApp.swift             # @main, NSStatusItem, popover, meeting countdown
+    ├── AppState.swift             # Observable state — phase, transcripts, meetings
+    ├── Models/                    # Recording, Transcript, Meeting structs
+    ├── Services/                  # AudioRecorder, Transcriber, CalendarService,
+    │                              # TranscriptStore, EncryptionService, StorageHardening
     └── Views/                     # PopoverView, TranscriptDetailView, MeetingRow
 ```
 
-## Troubleshooting
+---
 
-| Symptom | Fix |
-| --- | --- |
-| Build hangs at "Computing version..." | First build only; WhisperKit's deps are large. Give it 5 min before worrying. |
-| Recording starts but transcript is empty | Screen Recording was granted *after* this session — quit the app and relaunch. |
-| Calendar list stays empty | Ensure your Google account is in the macOS Calendar app, then click the refresh arrow in the popover. |
-| Transcription is very slow | The `small.en` model needs the Neural Engine. On Intel Macs, swap to `tiny.en` in `Transcriber.swift`. |
+## Limitations
+
+- **No real-time transcript** — text appears after you stop recording. Whisper runs as a single batch pass.
+- **Basic speaker separation only** — segments are tagged as *You* (your mic) or *Others* (system audio). Two remote speakers are both labeled *Others*. True per-speaker diarization is not supported.
+- **English only** — uses the `small.en` model. Swap to a multilingual model in `Transcriber.swift` for other languages.
+- **Ad-hoc signed** — runs on the machine it was built on. Distributing to other Macs without code changes requires an Apple Developer ID ($99/year). See the permission loop section for the rebuild-and-reset dance this causes.
