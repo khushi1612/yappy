@@ -1,0 +1,9 @@
+# SPM build artifacts (rebuilt by ./build.sh — can be GBs, machine-specific)
+.build/
+
+# Built app bundle (rebuilt by ./build.sh)
+Yappy.app/
+
+# macOS noise
+.DS_Store
+*.swp

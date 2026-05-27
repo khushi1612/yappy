@@ -1,0 +1,211 @@
+import SwiftUI
+
+struct TranscriptDetailView: View {
+    let transcript: Transcript
+    let onClose: () -> Void
+    @State private var copied = false
+    @State private var editedTitle: String
+    @FocusState private var titleFocused: Bool
+
+    init(transcript: Transcript, onClose: @escaping () -> Void) {
+        self.transcript = transcript
+        self.onClose = onClose
+        self._editedTitle = State(initialValue: transcript.title)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+            if !transcript.attendees.isEmpty {
+                attendeeStrip
+                Divider()
+            }
+            segmentList
+        }
+        .frame(minWidth: 540, minHeight: 380)
+        .onAppear { AppState.shared.markTranscriptSeen(transcript.id) }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                TextField("Untitled meeting", text: $editedTitle)
+                    .font(.system(size: 17, weight: .semibold))
+                    .textFieldStyle(.plain)
+                    .focused($titleFocused)
+                    .onSubmit { saveTitle() }
+                    .onChange(of: titleFocused) { _, focused in
+                        if !focused { saveTitle() }
+                    }
+                    .help("Click to rename")
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                copy()
+            } label: {
+                Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .help("Close")
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 14)
+    }
+
+    private var subtitle: String {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, yyyy 'at' h:mm a"
+        let dur = Int(transcript.durationSeconds)
+        let m = dur / 60, s = dur % 60
+        return "\(f.string(from: transcript.createdAt)) • \(String(format: "%02d:%02d", m, s))"
+    }
+
+    // MARK: - Attendees
+
+    private var attendeeStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Attendees")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+                .tracking(0.5)
+            FlowLayout(spacing: 6) {
+                ForEach(transcript.attendees, id: \.self) { name in
+                    Text(name)
+                        .font(.system(size: 11))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - Segments
+
+    private var segmentList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if transcript.segments.isEmpty {
+                    Text("(empty transcript)")
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 30)
+                } else {
+                    ForEach(transcript.segments) { seg in
+                        SegmentRow(segment: seg)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func saveTitle() {
+        let trimmed = editedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { editedTitle = transcript.title; return }
+        guard trimmed != transcript.title else { return }
+        AppState.shared.renameTranscript(id: transcript.id, title: trimmed)
+    }
+
+    private func copy() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(transcript.plainText, forType: .string)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+    }
+}
+
+// MARK: - Segment row
+
+private struct SegmentRow: View {
+    let segment: TranscriptSegment
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(segment.formattedStart)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .frame(width: 56, alignment: .leading)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(segment.speaker.displayName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(speakerColor)
+                Text(segment.text)
+                    .font(.system(size: 13))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var speakerColor: Color {
+        segment.speaker == .you ? .accentColor : .orange
+    }
+}
+
+// MARK: - Simple flow layout for attendee chips
+
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var rowWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if rowWidth + size.width > maxWidth, rowWidth > 0 {
+                totalHeight += rowHeight + spacing
+                rowWidth = 0
+                rowHeight = 0
+            }
+            rowWidth += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        totalHeight += rowHeight
+        return CGSize(width: maxWidth.isFinite ? maxWidth : rowWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x: CGFloat = bounds.minX
+        var y: CGFloat = bounds.minY
+        var rowHeight: CGFloat = 0
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x + size.width > bounds.maxX, x > bounds.minX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
