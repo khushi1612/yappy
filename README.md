@@ -83,7 +83,9 @@ Granted the first time you click **Start recording**. Click Allow in the system 
 
 ### Screen Recording (system audio)
 
-Also prompted on first record. macOS requires Screen Recording permission even when you only want audio — this is a ScreenCaptureKit requirement, not something Yappy can work around.
+Also prompted on first record. **Yappy does not record your screen or save any video.** It only captures audio.
+
+The reason this permission appears is that the only macOS API for capturing system audio — what other people say on a call — is ScreenCaptureKit. Apple gates that entire API behind the Screen Recording permission, even when you only use the audio part of it. Yappy requests a 1×1 pixel video stream (the minimum required to start the session) and immediately discards it. Only the audio is kept.
 
 **After granting Screen Recording you must quit and relaunch Yappy.** The permission only takes effect in a new process. Steps:
 
