@@ -66,15 +66,24 @@ A menu bar icon appears. You're ready.
 
 ## Permissions setup (important — read before clicking Start)
 
-Yappy needs three macOS permissions. They are requested automatically, but Screen Recording has a quirk that trips everyone up on the first run.
+Yappy needs four permissions to work fully. Here's a quick summary, followed by step-by-step instructions for each.
+
+| Permission | What it's for | When asked | Relaunch needed? |
+|---|---|---|---|
+| **Microphone** | Recording your voice | First time you click Start recording | No |
+| **Screen Recording** | Capturing system audio from the call | First time you click Start recording | **Yes** |
+| **Calendar** | Reading upcoming meetings from macOS Calendar | First time you open the popover | No |
+| **File storage** | Saving encrypted transcripts and temporary audio to `~/Library/Application Support/Yappy/` | Never — no prompt, handled automatically | No |
+
+---
 
 ### Microphone
 
 Granted the first time you click **Start recording**. Click Allow in the system prompt. No relaunch needed.
 
-### Screen Recording
+### Screen Recording (system audio)
 
-Also prompted on first record. macOS requires Screen Recording even when you only want system audio (this is a ScreenCaptureKit requirement).
+Also prompted on first record. macOS requires Screen Recording permission even when you only want audio — this is a ScreenCaptureKit requirement, not something Yappy can work around.
 
 **After granting Screen Recording you must quit and relaunch Yappy.** The permission only takes effect in a new process. Steps:
 
@@ -86,7 +95,11 @@ Also prompted on first record. macOS requires Screen Recording even when you onl
 
 ### Calendar (Full Access)
 
-Prompted the first time you open the popover. If you skip it, the *Today's meetings* section stays empty but everything else works. Grant it from **System Settings → Privacy & Security → Calendars** at any time.
+Prompted the first time you open the popover. If you skip it, the *Today's meetings* section stays empty but everything else works. Grant it at any time from **System Settings → Privacy & Security → Calendars**.
+
+### File storage (no prompt required)
+
+Yappy automatically creates and manages its own storage folder at `~/Library/Application Support/Yappy/`. No permission prompt is shown — macOS allows apps to write to their own Application Support directory without asking. Your transcripts, the encryption key, and any temporary audio files all live here.
 
 ---
 
