@@ -112,7 +112,9 @@ tccutil reset Accessibility com.local.yappy
 open /Applications/Yappy.app
 ```
 
-**Commit locally after every working iteration.** `~/Yappy` is a git repository (branch `main`). Once a change set is verified working, stage the relevant source/doc files (skip `*.swift.bak` and the `Yappy.app/` build output, which is already gitignored) and commit. This is the canonical rollback path — no need for ad-hoc `.bak` copies.
+**Update CLAUDE.md with every major decision before committing.** This file is the canonical context for future sessions — if a change introduces a new file, permission, UI convention, dependency, gotcha, or reverses a prior decision, edit the relevant section above (not the bottom) and add a dated one-line entry to *Recent change log*. Skip CLAUDE.md updates only for trivial fixes (typos, single-line bugs). The *Maintenance protocol* section at the bottom enumerates which subsection each change-type belongs in.
+
+**Commit locally after every working iteration.** `~/Yappy` is a git repository (branch `main`). Once a change set is verified working AND CLAUDE.md is up to date, stage the relevant source/doc files (skip `*.swift.bak` and the `Yappy.app/` build output, which is already gitignored) and commit. This is the canonical rollback path — no need for ad-hoc `.bak` copies.
 
 ```sh
 cd ~/Yappy
