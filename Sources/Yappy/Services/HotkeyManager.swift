@@ -48,7 +48,7 @@ final class HotkeyManager {
 
         if !trusted {
             onAccessibilityDenied?(
-                "Yappy needs Accessibility permission to detect the dictation hotkey globally. Open System Settings → Privacy & Security → Accessibility, enable Yappy, then quit and relaunch."
+                "Accessibility permission is needed for the dictation hotkey to work globally. Open System Settings → Privacy & Security → Accessibility, enable Yappy, then QUIT AND RELAUNCH the app for the change to take effect."
             )
         }
     }

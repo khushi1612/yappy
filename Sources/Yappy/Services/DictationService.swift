@@ -9,10 +9,14 @@ enum DictationError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .alreadyRecording: return "Dictation is already in progress."
-        case .microphoneDenied: return "Microphone access was denied."
-        case .engineFailed(let m): return "Audio engine failed: \(m)"
-        case .noAudioCaptured: return "No audio was captured."
+        case .alreadyRecording:
+            return "Dictation is already in progress."
+        case .microphoneDenied:
+            return "Microphone access is needed for dictation. Open System Settings → Privacy & Security → Microphone, enable Yappy, then try again."
+        case .engineFailed(let m):
+            return "Audio engine failed: \(m)"
+        case .noAudioCaptured:
+            return "No audio was captured. Hold the hotkey for at least half a second while speaking."
         }
     }
 }

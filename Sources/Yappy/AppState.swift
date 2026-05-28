@@ -69,7 +69,10 @@ final class AppState: ObservableObject {
     }
 
     func startDictation() async {
-        guard phase == .idle else { return }
+        if phase != .idle {
+            lastError = "Dictation is disabled during a meeting recording. Stop the current recording first."
+            return
+        }
         guard dictationPhase == .idle else { return }
         do {
             try await DictationService.shared.start()

@@ -7,6 +7,9 @@ struct DictationTabView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if state.phase != .idle {
+                disabledBanner
+            }
             header
             Divider()
             list
@@ -20,6 +23,20 @@ struct DictationTabView: View {
                 onCancel: { showingHotkeySheet = false }
             )
         }
+    }
+
+    private var disabledBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "pause.circle.fill")
+                .foregroundStyle(.orange)
+            Text("Dictation paused — meeting recording in progress")
+                .font(.system(size: 12, weight: .medium))
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.12))
+        .help("Dictation is disabled while a meeting is recording so the two streams don't fight over the microphone. Stop the current recording from the menu bar to re-enable dictation.")
     }
 
     private var header: some View {

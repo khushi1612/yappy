@@ -16,9 +16,9 @@ enum RecorderError: LocalizedError {
         case .alreadyRecording:
             return "A recording is already in progress."
         case .microphoneDenied:
-            return "Microphone access was denied. Open System Settings → Privacy & Security → Microphone and enable Yappy."
+            return "Microphone access is needed to record meetings. Open System Settings → Privacy & Security → Microphone, enable Yappy, then try again."
         case .screenRecordingDenied:
-            return "Screen Recording permission is needed. Open System Settings → Privacy & Security → Screen Recording, enable Yappy, then QUIT AND RELAUNCH the app."
+            return "Screen Recording permission is needed (audio only — no video). Open System Settings → Privacy & Security → Screen Recording, enable Yappy, then QUIT AND RELAUNCH the app for the change to take effect."
         case .systemAudioFailed(let detail):
             return "System audio capture failed: \(detail)"
         case .noDisplay:
