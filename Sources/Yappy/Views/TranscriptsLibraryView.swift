@@ -3,8 +3,10 @@ import SwiftUI
 
 struct TranscriptsLibraryView: View {
     @ObservedObject var state: AppState = .shared
+    @State private var exportMode = false
     @State private var selected: Set<UUID> = []
     @State private var lastExportCount: Int?
+    @State private var copiedID: UUID?
 
     private var allSelected: Bool {
         !state.transcripts.isEmpty && selected.count == state.transcripts.count
@@ -15,30 +17,56 @@ struct TranscriptsLibraryView: View {
             header
             Divider()
             list
-            Divider()
-            footer
+            if exportMode {
+                Divider()
+                exportFooter
+            }
         }
     }
+
+    // MARK: - Header
 
     private var header: some View {
         HStack(spacing: 10) {
             Text("Transcripts")
                 .font(.system(size: 15, weight: .semibold))
             Spacer()
-            Button(allSelected ? "Deselect all" : "Select all") {
-                if allSelected {
-                    selected.removeAll()
-                } else {
-                    selected = Set(state.transcripts.map(\.id))
+            if exportMode {
+                Button(allSelected ? "Deselect all" : "Select all") {
+                    if allSelected {
+                        selected.removeAll()
+                    } else {
+                        selected = Set(state.transcripts.map(\.id))
+                    }
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(state.transcripts.isEmpty)
+
+                Button("Done") {
+                    exitExportMode()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button {
+                    exportMode = true
+                    selected = []
+                    lastExportCount = nil
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(state.transcripts.isEmpty)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(state.transcripts.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
+
+    // MARK: - List
 
     @ViewBuilder
     private var list: some View {
@@ -97,6 +125,8 @@ struct TranscriptsLibraryView: View {
         return f.string(from: date)
     }
 
+    // MARK: - Row
+
     private func row(for t: Transcript) -> some View {
         let isOn = Binding<Bool>(
             get: { selected.contains(t.id) },
@@ -105,9 +135,11 @@ struct TranscriptsLibraryView: View {
             }
         )
         return HStack(spacing: 10) {
-            Toggle("", isOn: isOn)
-                .toggleStyle(.checkbox)
-                .labelsHidden()
+            if exportMode {
+                Toggle("", isOn: isOn)
+                    .toggleStyle(.checkbox)
+                    .labelsHidden()
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(t.title)
                     .font(.system(size: 13, weight: .medium))
@@ -117,22 +149,39 @@ struct TranscriptsLibraryView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Open") {
-                state.markTranscriptSeen(t.id)
-                TranscriptWindowManager.shared.open(t)
+            if !exportMode {
+                Button {
+                    state.copyTranscript(t)
+                    copiedID = t.id
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        if copiedID == t.id { copiedID = nil }
+                    }
+                } label: {
+                    Image(systemName: copiedID == t.id ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Copy transcript text")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
         .onTapGesture {
-            isOn.wrappedValue.toggle()
+            if exportMode {
+                isOn.wrappedValue.toggle()
+            } else {
+                state.markTranscriptSeen(t.id)
+                TranscriptWindowManager.shared.open(t)
+            }
         }
     }
 
-    private var footer: some View {
+    // MARK: - Footer
+
+    private var exportFooter: some View {
         HStack {
             if let n = lastExportCount {
                 Text("Exported \(n) file\(n == 1 ? "" : "s") to ~/Documents/Yappy Exports")
@@ -154,6 +203,12 @@ struct TranscriptsLibraryView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    private func exitExportMode() {
+        exportMode = false
+        selected = []
+        lastExportCount = nil
     }
 
     private func subtitle(_ t: Transcript) -> String {

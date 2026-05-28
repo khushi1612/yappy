@@ -26,7 +26,7 @@ final class AppState: ObservableObject {
     @Published var newTranscriptID: UUID?
 
     @Published var dictationPhase: DictationPhase = .idle
-    @Published var dictationText: String = ""
+    @Published var dictations: [Dictation] = []
     @Published var dictationHotkey: KeyCombo = Settings.dictationHotkey
 
     private let recorder = AudioRecorder()
@@ -36,6 +36,7 @@ final class AppState: ObservableObject {
 
     private init() {
         transcripts = (try? TranscriptStore.shared.loadAll()) ?? []
+        dictations = (try? DictationStore.shared.loadAll()) ?? []
         scheduleMeetingRefresh()
         setupDictationHotkey()
     }
@@ -86,7 +87,9 @@ final class AppState: ObservableObject {
             let raw = try await DictationService.shared.stopAndTranscribe()
             if !raw.isEmpty {
                 let cleaned = await DictationCleaner.clean(raw)
-                dictationText = cleaned
+                let entry = Dictation(text: cleaned)
+                try? DictationStore.shared.save(entry)
+                dictations.insert(entry, at: 0)
                 SystemPaste.paste(cleaned)
             }
         } catch {
@@ -95,10 +98,15 @@ final class AppState: ObservableObject {
         dictationPhase = .idle
     }
 
-    func copyDictation() {
+    func deleteDictation(_ dictation: Dictation) {
+        try? DictationStore.shared.delete(dictation)
+        dictations.removeAll { $0.id == dictation.id }
+    }
+
+    func copyDictation(_ dictation: Dictation) {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(dictationText, forType: .string)
+        pb.setString(dictation.text, forType: .string)
     }
 
     var isRecording: Bool {

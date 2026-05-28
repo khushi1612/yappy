@@ -3,15 +3,13 @@ import SwiftUI
 struct DictationTabView: View {
     @ObservedObject var state: AppState = .shared
     @State private var showingHotkeySheet = false
-    @State private var copied = false
+    @State private var copiedID: UUID?
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            editorArea
-            Divider()
-            footer
+            list
         }
         .sheet(isPresented: $showingHotkeySheet) {
             HotkeyRecorderView(
@@ -68,52 +66,116 @@ struct DictationTabView: View {
         }
     }
 
-    private var editorArea: some View {
-        TextEditor(text: $state.dictationText)
-            .font(.system(size: 13))
-            .scrollContentBackground(.hidden)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+    @ViewBuilder
+    private var list: some View {
+        if state.dictations.isEmpty {
+            VStack(spacing: 6) {
+                Spacer()
+                Text("No dictations yet.")
+                    .foregroundStyle(.secondary)
+                Text("Hold \(state.dictationHotkey.displayName) anywhere on your Mac to dictate. Each clip lands here with a timestamp.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+                Spacer()
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .topLeading) {
-                if state.dictationText.isEmpty && state.dictationPhase == .idle {
-                    Text("Hold \(state.dictationHotkey.displayName) anywhere on your Mac to dictate. Your speech will appear here.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 18)
-                        .allowsHitTesting(false)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(grouped, id: \.date) { group in
+                        sectionHeader(group.label)
+                        ForEach(group.items) { d in
+                            row(for: d)
+                            Divider()
+                        }
+                    }
                 }
             }
+        }
     }
 
-    private var footer: some View {
-        HStack {
-            Text("\(state.dictationText.count) characters")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Spacer()
-            Button {
-                state.dictationText = ""
-            } label: {
-                Text("Clear")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .disabled(state.dictationText.isEmpty)
+    private func sectionHeader(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .textCase(.uppercase)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
 
-            Button {
-                state.copyDictation()
-                copied = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-            } label: {
-                Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+    private func row(for d: Dictation) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(timeLabel(d.createdAt))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    state.copyDictation(d)
+                    copiedID = d.id
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        if copiedID == d.id { copiedID = nil }
+                    }
+                } label: {
+                    Image(systemName: copiedID == d.id ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Copy text")
+
+                Button {
+                    state.deleteDictation(d)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Delete")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-            .disabled(state.dictationText.isEmpty)
+            Text(d.text)
+                .font(.system(size: 13))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
+    }
+
+    private var grouped: [(date: Date, label: String, items: [Dictation])] {
+        let cal = Calendar.current
+        let groups = Dictionary(grouping: state.dictations) { cal.startOfDay(for: $0.createdAt) }
+        return groups
+            .map { (day, items) in
+                (date: day,
+                 label: Self.dayLabel(for: day),
+                 items: items.sorted { $0.createdAt > $1.createdAt })
+            }
+            .sorted { $0.date > $1.date }
+    }
+
+    private static func dayLabel(for date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return "Today" }
+        if cal.isDateInYesterday(date) { return "Yesterday" }
+        let f = DateFormatter()
+        f.dateFormat = "EEEE, MMM d, yyyy"
+        return f.string(from: date)
+    }
+
+    private func timeLabel(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "h:mm a"
+        return f.string(from: date)
     }
 }
