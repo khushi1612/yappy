@@ -60,4 +60,25 @@ struct Transcript: Identifiable, Codable, Hashable {
             .map { "[\($0.formattedStart)] \($0.speaker.displayName): \($0.text)" }
             .joined(separator: "\n")
     }
+
+    /// Markdown rendering used by Export.
+    var markdown: String {
+        let dateFmt = DateFormatter()
+        dateFmt.dateFormat = "MMM d, yyyy 'at' h:mm a"
+        var out = "# \(title)\n\n"
+        out += "**Date:** \(dateFmt.string(from: createdAt))  \n"
+        out += "**Duration:** \(Int(durationSeconds.rounded()).mmSS)  \n"
+        if !attendees.isEmpty {
+            out += "**Attendees:** \(attendees.joined(separator: ", "))  \n"
+        }
+        out += "\n---\n\n"
+        if segments.isEmpty {
+            out += "_No transcript content._\n"
+        } else {
+            for seg in segments {
+                out += "**\(seg.speaker.displayName)** _[\(seg.formattedStart)]_: \(seg.text)\n\n"
+            }
+        }
+        return out
+    }
 }

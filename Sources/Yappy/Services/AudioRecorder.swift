@@ -202,6 +202,15 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func startMicCapture() throws {
         let input = audioEngine.inputNode
+        // Route the mic through AUVoiceProcessing so macOS's built-in echo
+        // cancellation removes speaker leakage from the mic stream. Without
+        // this, anything coming out of the speakers gets re-captured by the
+        // mic and tagged "You" in the transcript.
+        do {
+            try input.setVoiceProcessingEnabled(true)
+        } catch {
+            Self.debugLog("setVoiceProcessingEnabled failed: \(error) — continuing without AEC")
+        }
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0 else {
             throw RecorderError.missingFile

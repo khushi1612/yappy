@@ -16,13 +16,16 @@ The user is **Khushi Sharma**, a Bloomreach technical writer. This is a personal
 | --- | --- | --- |
 | Language / UI | Swift + SwiftUI + AppKit (NSStatusItem, NSWindow, NSPopover) | Native menu-bar app, best macOS integration |
 | Build | Swift Package + `build.sh` | User does not have Xcode (only Command Line Tools); SPM + a shell script that assembles the `.app` bundle works without it |
-| Transcription | [WhisperKit](https://github.com/argmaxinc/WhisperKit) (`openai_whisper-small.en`) | Pure-Swift, runs on Neural Engine, auto-downloads model. Originally planned `whisper.cpp` but WhisperKit integrates cleaner |
+| Transcription | [WhisperKit](https://github.com/argmaxinc/WhisperKit) (`openai_whisper-base.en`, ~145 MB) | Pure-Swift, runs on Neural Engine. English-only by user request — they tried `small` (multilingual) but Slovenian quality was poor and they prefer fast English over multilingual. `base.en` is ~3× faster than `small.en` for typical dictation clips. |
+| Whisper model storage | `~/Library/Application Support/Yappy/models/...` via WhisperKit's `downloadBase:` parameter | **Critical**: do NOT use the HubApi default of `~/Documents/huggingface/...` — macOS 14+ TCC silently revokes ~/Documents access on every cdhash change, manifesting as "couldn't be removed because you don't have permission". App Support is outside that gate. See *Known crashes*. |
+| Dictation cleanup | Apple Foundation Models (`LanguageModelSession`) on macOS 26+ | On-device LLM with 5 user-defined rules (grammar, fillers, paragraphs, tone, punctuation). Falls back to raw Whisper text if Apple Intelligence is disabled or call fails. |
+| Dictation paste | Save → swap → ⌘V → restore pasteboard | After dictation, `SystemPaste.paste(_:)` puts cleaned text on the pasteboard, posts a synthetic ⌘V via `CGEvent`, then restores the prior clipboard ~250 ms later. Requires Accessibility (already needed for hotkey). |
 | System audio capture | ScreenCaptureKit (`SCStream` with `capturesAudio = true`) | Built into macOS 13+, doesn't require BlackHole or any virtual audio device |
 | Mic capture | AVAudioEngine input tap | Standard, reliable |
 | Calendar | EventKit reading the macOS Calendar store | No in-app Google OAuth — user adds Google account via System Settings → Internet Accounts; we read everything that way |
 | Encryption | AES-256-GCM via CryptoKit. **Key in a file, not Keychain** | Keychain ACL is bound to the binary's signature; every rebuild invalidates it and prompts the user. File-based key (mode 600 in a 700-perm dir) avoids that loop. See *Encryption* below. |
 | Signing | Ad-hoc (`codesign --sign -`) | No Apple Developer ID. This is the root cause of most rough edges (see *Permissions and TCC quirks*) |
-| Code signing platform constraint | macOS 14+ (Sonoma); user runs macOS 26.4 | WhisperKit needs macOS 14, EventKit's `requestFullAccessToEvents` is macOS 14+ |
+| Code signing platform constraint | macOS 14+ (Sonoma); user runs macOS 26.4 | WhisperKit needs macOS 14, EventKit's `requestFullAccessToEvents` is macOS 14+, Foundation Models needs macOS 26+ |
 
 ## Project layout
 
@@ -60,18 +63,34 @@ The user is **Khushi Sharma**, a Bloomreach technical writer. This is a personal
     │   ├── StorageHardening.swift         # 700 perms, .metadata_never_index marker, isExcludedFromBackup
     │   └── TranscriptWindowManager.swift  # opens an NSWindow per transcript, deduplicates
     └── Views/
-        ├── PopoverView.swift              # the menu bar dropdown — record button, today's meetings, recent transcripts, error banner, Quit
+        ├── PopoverView.swift              # the menu bar dropdown — record button, today's meetings, "Go to" shortcuts (Transcripts / Dictation), error banner, Quit
         ├── MeetingRow.swift               # one row per meeting; "Join & record" / "Record" / disabled "Ended"
-        └── TranscriptDetailView.swift     # transcript window: header (title/copy/X), attendee chips, scrollable speaker-tagged segments
+        ├── TranscriptDetailView.swift     # transcript window: header (title/copy/X), attendee chips, scrollable speaker-tagged segments
+        ├── TranscriptsLibraryView.swift   # all transcripts list, multi-select + Select all + Export selected, date headers, embeddable
+        ├── MainView.swift                 # unified window — NavigationSplitView with sidebar (Meetings/Transcripts/Dictation); also defines MainWindowManager
+        ├── MeetingsTabView.swift          # full meetings list pane in the unified window
+        ├── DictationTabView.swift         # dictation text editor + hotkey label + Set shortcut + Copy/Clear
+        └── HotkeyRecorderView.swift       # modal sheet that captures the next key combo and returns a KeyCombo
 ```
+
+Additional services for dictation:
+- `Services/Settings.swift` — `KeyCombo` struct + UserDefaults wrapper for the dictation hotkey. Default = right-option (keyCode 61). User can rebind via the HotkeyRecorderView sheet.
+- `Services/HotkeyManager.swift` — global+local NSEvent monitors for keyDown/keyUp/flagsChanged filtered against the configured KeyCombo. Probes `AXIsProcessTrustedWithOptions` and surfaces a friendly error if untrusted. Re-registers on hotkey change. Logs every event to `~/Library/Logs/Yappy/hotkey.log` for debugging.
+- `Services/DictationService.swift` — mic-only recorder. **Does NOT use voice processing** (over-suppressed user voice, see *Known crashes*). Writes a transient WAV under `Application Support/Yappy/Dictation/`, transcribes via `Transcriber.shared.transcribeSingleStream(audioPath:)`, deletes the file. Logs to `~/Library/Logs/Yappy/dictation.log`.
+- `Services/DictationCleaner.swift` — runs the 5 cleanup rules (grammar, fillers, paragraphs, preserve tone, punctuation) through Apple's `FoundationModels.LanguageModelSession`. Falls back to raw text if unavailable.
+- `Services/SystemPaste.swift` — saves the current pasteboard, sets the cleaned text, posts a synthetic ⌘V at `cgAnnotatedSessionEventTap` level, restores the original pasteboard 250 ms later.
 
 User-facing data lives at `~/Library/Application Support/Yappy/`:
 - `Transcripts/transcripts.enc` — AES-GCM ciphertext, single file, all transcripts
 - `Transcripts/.key.bin` — 32-byte symmetric key, mode 600, excluded from backup
 - `Recordings/` — temporary WAVs while recording; auto-deleted after transcription
-- `Models/` — WhisperKit's CoreML model cache
+- `Dictation/` — transient mic WAVs for dictation; deleted immediately after each transcription
+- `models/argmaxinc/whisperkit-coreml/openai_whisper-base.en/` — WhisperKit's CoreML model cache. **Never under ~/Documents** (TCC trap).
 
-Diagnostic log: `~/Library/Logs/Yappy/diagnostic.log` (only present when troubleshooting; written by AudioRecorder).
+Diagnostic logs at `~/Library/Logs/Yappy/`:
+- `diagnostic.log` — AudioRecorder per-step output (Screen Recording / mic init failures)
+- `hotkey.log` — every NSEvent the HotkeyManager sees, plus press/release decisions
+- `dictation.log` — DictationService start/stop, audio file size, Whisper output text
 
 ## Build / install / relaunch workflow
 
@@ -86,6 +105,7 @@ cp -R Yappy.app /Applications/
 touch /Applications/Yappy.app              # bumps Finder's icon cache
 tccutil reset ScreenCapture com.local.yappy
 tccutil reset Microphone com.local.yappy
+tccutil reset Accessibility com.local.yappy
 open /Applications/Yappy.app
 ```
 
@@ -93,6 +113,7 @@ After running this, the user should:
 1. Click the menu bar icon → **Start recording** → Allow Microphone prompt
 2. Allow Screen Recording prompt → **quit and relaunch Yappy** (required for Screen Recording to activate)
 3. Click Start again — should record cleanly
+4. To use dictation, hold the configured hotkey → first time, Allow Accessibility prompt → enable Yappy in System Settings → Privacy & Security → Accessibility → quit and relaunch
 
 `build.sh` does, in order:
 1. `swift build -c release --arch <auto-detected>`
@@ -107,11 +128,12 @@ Every rebuild + `cp -R` produces a binary with a different `cdhash`, which has c
 
 ## Permissions and TCC quirks (important)
 
-Yappy needs three permissions:
+Yappy needs four permissions:
 
 1. **Microphone** (`NSMicrophoneUsageDescription`) — for AVAudioEngine input.
 2. **Screen Recording** (`NSScreenCaptureUsageDescription`) — required by ScreenCaptureKit even when you only want audio. **The user must quit and relaunch Yappy after granting this**, or the running process won't see the new permission.
 3. **Calendar** (`NSCalendarsFullAccessUsageDescription`) — for EventKit.
+4. **Accessibility** — for `NSEvent.addGlobalMonitorForEvents` so the dictation hotkey is detected even when Yappy isn't focused. No Info.plist key (Apple manages the prompt). Must be granted in System Settings → Privacy & Security → Accessibility, with a quit-and-relaunch after granting. Same ad-hoc-signing churn as the others — bake `tccutil reset Accessibility com.local.yappy` into the build sequence.
 
 **The big gotcha**: macOS TCC (the permission database) keys permission grants off the binary's `cdhash`. Ad-hoc signing produces a new `cdhash` on every rebuild. Effect: each time we rebuild and reinstall, **TCC silently invalidates the existing grant** even though the toggle in System Settings still appears ON. The user sees a permission prompt, goes to Settings, sees Yappy is already toggled on, comes back, prompt happens again — infinite loop.
 
@@ -161,6 +183,28 @@ It also strips Whisper's special tokens (`<|startoftranscript|>`, `<|0.00|>`, `<
 
 **Honest about limits**: This is *not* real diarization. Yappy can distinguish "you" from "everyone else on the call", not Alice from Bob. Two remote speakers will both appear as **Others**. Quality depends on headphone use — without headphones the mic also picks up speakers, leading to dedup work.
 
+**Speaker-leakage gate**: in addition to text-prefix dedup, `Transcriber` builds an RMS energy envelope (one sample per 100 ms, streamed in 10 s chunks) for both mic and system streams, and drops mic segments whose system-stream energy was at least 1.5× higher over the same interval. AEC (`setVoiceProcessingEnabled(true)`) is enabled on the meeting recorder's mic — but **NOT on dictation** (it over-suppresses solo speech).
+
+## Dictation pipeline
+
+Separate from meeting recording. Push-to-talk only.
+
+**Flow:**
+1. User holds the configured hotkey (default = right-option). `HotkeyManager` detects via global+local NSEvent monitors filtering `.keyDown/.keyUp/.flagsChanged` (modifier-only keys come through as `flagsChanged` and are matched by `keyCode` + presence of the corresponding modifier flag in `event.modifierFlags`).
+2. `onPress` → `AppState.startDictation()` → `DictationService.start()` opens AVAudioEngine input tap (no AEC, no SCStream), writes float32 mono 16 kHz WAV.
+3. Floating "Listening…" pill (red dot, pulsing) appears below the menu bar icon.
+4. User releases. `onRelease` → `AppState.finishDictation()` → pill text changes to "Transcribing…" (orange dot).
+5. `DictationService.stopAndTranscribe()` calls `Transcriber.shared.transcribeSingleStream(audioPath:)` (single-stream, no speaker tagging), returns joined text.
+6. `DictationCleaner.clean(_:)` runs the 5 rules through Apple Foundation Models. On any error, returns raw text.
+7. Cleaned text is set on `AppState.dictationText` (in-app text box reference) AND pasted into whatever text field has focus via `SystemPaste.paste(_:)`.
+8. Pill fades out.
+
+**Pre-warming**: `Transcriber.shared.preload()` is fired on a `Task.detached(priority: .utility)` at app launch. The model is loaded into memory + ANE-compiled in the background so the first dictation isn't held up by the 10–30 s cold-load cost.
+
+**Hold semantics**: tap-to-toggle is intentionally NOT supported. Quick taps record briefly, capture no audio (~4 KB WAV header only), produce empty Whisper output, no paste. The pill appears for ~50 ms then disappears — looks like nothing happened, which is the right behavior. To dictate, hold for at least ~500 ms.
+
+**Why dictation skips AEC**: `AVAudioEngine.inputNode.setVoiceProcessingEnabled(true)` enables AEC + AGC + noise suppression. Useful for meeting recording (mic picks up speaker leakage), but for solo push-to-talk it kills the user's voice signal — Whisper sees silence and outputs "Blank audio". The hallucination filter catches "Blank audio" specifically so it never lands in the text box.
+
 ## Calendar integration
 
 - `CalendarService.upcomingMeetings(windowHours:)` queries `EKEventStore` for events from start-of-today through `now + windowHours` (default 12).
@@ -183,9 +227,12 @@ Honor these unless the user explicitly changes their mind.
 - **Menu bar icon (transcribing state)**: `waveform.circle` SF Symbol, template — **pulses** (alpha oscillates 0.25↔1.0 at 50 ms intervals via `Timer` in `AppDelegate`) to signal work in progress.
 - **App icon (Finder/Dock/Spotlight)**: the colored Bloomreach mark, bundled as `AppIcon.icns`.
 - **Quit button** at bottom-right of popover: small **red bordered-prominent button labeled "Quit"** (text only, no icon).
-- **Popover sections**: record button at top, *Today's meetings* section (scrollable, max ~220 px tall), *Recent transcripts* section (scrollable, max ~180 px tall), Quit button.
+- **Popover sections**: record button at top, *Today's meetings* section (scrollable, max ~220 px tall), *Go to* section with two side-by-side bordered buttons (**Transcripts**, **Dictation**) and Quit. The popover does NOT list recent transcripts inline anymore — that lives in the unified window's Transcripts tab.
 - **Error display**: orange triangle banner at the **top** of the popover (not a tiny line at the bottom), with an X to dismiss.
+- **Unified window** (`MainView`): `NavigationSplitView` with sidebar (Meetings / Transcripts / Dictation) and detail. Single window, deduped via `MainWindowManager`. Opened from the popover's "Go to" buttons. The Transcripts shortcut deep-links to the Transcripts tab; the Dictation shortcut deep-links to the Dictation tab via `MainWindowController.shared.section`. The Transcripts tab in this window has the full multi-select + Select all + Export selected workflow (no separate library window — `LibraryWindowManager` was removed).
 - **Transcript view**: opens in its own resizable `NSWindow` (one window per transcript, focuses existing if reopening). Layout: editable title (plain `TextField`, styled as heading — click to rename, saves on Return or focus-loss via `AppState.renameTranscript`), **Copy** button + **X** close button top-right, attendee chips below header, scrollable timestamped segments below that. Speaker labels: **You** in accent color, **Others** in orange.
+- **Attendee chips**: show the first 3 by default. If more, append a `+N more` capsule (accent-tinted) that toggles to "Show fewer" when clicked. State held in `TranscriptDetailView.@State showAllAttendees`.
+- **Dictation pill** (push-to-talk overlay): borderless `NSPanel` (dark rounded pill, `.statusBar` level, `ignoresMouseEvents = true`) that appears just below the menu bar icon while the hotkey is held. Layout: small color-coded dot (red while listening, orange while transcribing) that **pulses** opacity 0.3↔1.0 every 50 ms, plus a label ("Listening…" → "Transcribing…"). Pre-sized for the longer label so the swap doesn't clip. Driven by `AppDelegate.observeDictation()` watching `state.$dictationPhase`.
 - **"New" badge**: small green "New" capsule appears next to a freshly completed transcript in the popover list. Cleared when the user opens that transcript (via `AppState.markTranscriptSeen`). Tracked via `AppState.newTranscriptID: UUID?`.
 - **Transcription-complete toast**: borderless `NSPanel` (dark rounded pill, `.statusBar` level, `ignoresMouseEvents = true`) fades in below the menu bar icon for ~3 s then fades out. Triggered in `AppDelegate.observePhase()` when phase transitions `.transcribing → .idle` with no error. No system notifications, no permissions needed.
 - **Meeting countdown in menu bar**: `statusItem.button.title` shows first 2 words of the next upcoming meeting + countdown (`in 5m`, `in 2h`, `now`). Always appends `…` when the full title is longer than what's shown. Updates every 20 s via `menuBarTimer`. Hidden during recording/transcribing. Only shown for meetings within 6 hours.
@@ -204,6 +251,9 @@ As of the most recent session:
 - **Double-installed mic tap on retry after a failed start.** `AVAudioEngine` asserts when `installTap` is called twice on the same bus. Fix: `AudioRecorder.start()` calls `tearDownAll()` at the top, and any throw inside the setup do/catch is followed by another `tearDownAll()` to restore a clean slate. Don't remove this defensive cleanup.
 - **Whisper special tokens leaking into transcript.** Strip via regex `<\|[^|<>]*\|>` in `Transcriber.cleanWhisperText` before saving the segment.
 - **`UNUserNotificationCenter` notifications silently suppressed.** macOS drops local notifications from an app that is currently the active process. Since Yappy is always running as a menu bar app, every `UNUserNotificationCenter.current().add(...)` call was silently discarded — even after adding `UNUserNotificationCenterDelegate` and returning `.banner` in `willPresent`. Fix: replaced entirely with a custom `NSPanel` toast (see *UI conventions — Transcription-complete toast*). Do not reintroduce `UserNotifications`.
+- **WhisperKit model in `~/Documents/huggingface/...` triggered TCC failures on every rebuild.** macOS 14+ has a "Files & Folders" TCC gate on `~/Documents` that's keyed on the binary's cdhash. Ad-hoc signing produces a new cdhash every build, so `~/Documents` access silently revokes — surfaces as `"controlMeta.bin couldn't be removed because you don't have permission"` (and meeting transcription "Model not found"). Fix: `Transcriber` passes an explicit `downloadBase:` pointing at `~/Library/Application Support/Yappy/`, and a one-time `migrateModelIfNeeded` moves any preexisting model out of `~/Documents`. Do not remove the `downloadBase:` parameter or revert the migration.
+- **AEC over-suppressed dictation.** `setVoiceProcessingEnabled(true)` on the dictation input made Whisper see near-silent audio and emit "Blank audio". Fix: do not enable voice processing in `DictationService.start()`. Voice processing IS still used for meeting recording (`AudioRecorder.startMicCapture()`) where speaker leakage is a real concern.
+- **"Listening…" → "Transcribing…" label clipping.** The pill panel was sized to the initial label's intrinsicContentSize, but updating the text field's stringValue doesn't resize its frame, so the longer "Transcribing…" got truncated to "Transcribir". Fix: in `showDictationPanel`, compute label size off a probe `NSTextField` carrying the longest expected string ("Transcribing…"), use that width regardless of initial text.
 
 ## Maintenance protocol
 
@@ -225,3 +275,15 @@ If a change affects:
 
 - **2026-05-27** — Initial CLAUDE.md created. Captures everything through the disk-cutout menu bar icon design and the still-open recording-start diagnostic loop.
 - **2026-05-27** — Added: transcribing-phase pulse animation, NSPanel toast on completion, meeting countdown in menu bar (first 2 words + `…` + timer), "New" badge on latest transcript, inline editable transcript title. Documented UNUserNotificationCenter suppression gotcha. Added full TCC-reset sequence to the build workflow.
+- **2026-05-28** — AEC + speaker-leakage gate: enabled `setVoiceProcessingEnabled(true)` in `AudioRecorder.startMicCapture` and added an energy-envelope filter in `Transcriber` that drops mic segments whose system-stream energy was clearly higher (1.5× threshold). Reduces false "You" labels when the user isn't on headphones.
+- **2026-05-28** — Transcript export: new `TranscriptsLibraryView` with multi-select + Select all + Export selected. Writes `<title>.md` to `~/Documents/Yappy Exports/` and reveals in Finder. Date-grouped (Today / Yesterday / full date headers).
+- **2026-05-28** — Unified window + dictation: new `MainView` (sidebar with Meetings / Transcripts / Dictation) opened from a popover button. Added `Settings.swift` (KeyCombo + UserDefaults), `HotkeyManager.swift` (global+local NSEvent push-to-talk monitoring, requires Accessibility), `DictationService.swift` (mic-only short-form recorder), and `Transcriber.transcribeSingleStream` for non-speaker-tagged transcription. Default hotkey = right-option. Dictation text is ephemeral — single text box, no persistence.
+- **2026-05-28** — Popover restructure: replaced inline "Recent transcripts" list with a *Go to* section (Transcripts + Dictation buttons that open the unified window deep-linked to the right tab via `MainWindowController.shared.section`). Removed the redundant standalone library window (`LibraryWindowManager`) — Transcripts tab in the unified window now hosts the full multi-select + Select all + Export-selected workflow.
+- **2026-05-28** — WhisperKit model storage moved out of `~/Documents` into `~/Library/Application Support/Yappy/` to dodge macOS 14+ TCC on Documents. Added one-time `migrateModelIfNeeded` to `Transcriber` so existing downloads aren't lost. See *Known crashes*.
+- **2026-05-28** — Whisper pipeline pre-warm at app launch (`Task.detached(priority: .utility) { await Transcriber.shared.preload() }` in `applicationDidFinishLaunching`) so the first dictation doesn't pay the cold-load cost.
+- **2026-05-28** — Removed AEC from dictation (it was killing solo voice signal → "Blank audio" output). Added "blank audio" / "[blank_audio]" variants to the Whisper hallucination filter as a defense in depth.
+- **2026-05-28** — System-wide paste: dictation result is pasted into the focused text field via save-pasteboard → set text → synthetic ⌘V (`CGEvent` at `cgAnnotatedSessionEventTap`) → restore-pasteboard pattern. New `Services/SystemPaste.swift`. The in-app `dictationText` still updates as a "last result" reference, but the primary destination is the focused field.
+- **2026-05-28** — Floating dictation pill: borderless `NSPanel` near the menu bar with a pulsing color dot ("Listening…" red → "Transcribing…" orange) driven by `AppDelegate.observeDictation()`. Pre-sized to the longer label to avoid truncation on swap.
+- **2026-05-28** — Dictation cleanup: new `Services/DictationCleaner.swift` runs the user's 5 rules (grammar/typos, fillers, paragraphs, preserve tone, punctuation) through Apple `FoundationModels.LanguageModelSession` on macOS 26+. Falls back to raw text if Apple Intelligence isn't enabled or the call fails.
+- **2026-05-28** — Whisper model swapped to `openai_whisper-base.en` (English-only, ~145 MB, ~3× faster than `small.en`). Tried `small` (multilingual) briefly for Slovenian support but quality was poor; reverted to English-only fast model. Old `small`/`small.en` model dirs deleted to reclaim ~953 MB.
+- **2026-05-28** — Attendee strip in `TranscriptDetailView` now shows first 3 chips by default with a `+N more` capsule that toggles to "Show fewer" when expanded.

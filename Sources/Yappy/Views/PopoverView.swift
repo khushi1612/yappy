@@ -12,7 +12,7 @@ struct PopoverView: View {
             Divider()
             meetingsSection
             Divider()
-            transcriptsSection
+            goToSection
         }
         .padding(14)
         .frame(width: 360)
@@ -142,60 +142,31 @@ struct PopoverView: View {
         }
     }
 
-    private var transcriptsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Recent transcripts")
+    private var goToSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Go to")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-            if state.transcripts.isEmpty {
-                Text("Nothing recorded yet.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(state.transcripts) { t in
-                            Button {
-                                state.markTranscriptSeen(t.id)
-                                TranscriptWindowManager.shared.open(t)
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 5) {
-                                            Text(t.title)
-                                                .font(.system(size: 12, weight: .medium))
-                                                .lineLimit(1)
-                                            if t.id == state.newTranscriptID {
-                                                Text("New")
-                                                    .font(.system(size: 9, weight: .semibold))
-                                                    .foregroundStyle(.white)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.green, in: Capsule())
-                                            }
-                                        }
-                                        Text(transcriptSubtitle(t))
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Button {
-                                        state.copyTranscript(t)
-                                    } label: {
-                                        Image(systemName: "doc.on.doc")
-                                            .font(.system(size: 11))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Copy transcript")
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.vertical, 3)
-                        }
-                    }
+            HStack(spacing: 8) {
+                Button {
+                    MainWindowManager.shared.open(initialSection: .transcripts)
+                } label: {
+                    Label("Transcripts", systemImage: "text.alignleft")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                 }
-                .frame(maxHeight: 180)
+                .buttonStyle(.bordered)
+                .help("Open the Yappy window on the Transcripts tab")
+
+                Button {
+                    MainWindowManager.shared.open(initialSection: .dictation)
+                } label: {
+                    Label("Dictation", systemImage: "mic.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.bordered)
+                .help("Open the dictation pane")
             }
             HStack {
                 Spacer()
@@ -209,15 +180,9 @@ struct PopoverView: View {
                 .controlSize(.small)
                 .tint(.red)
                 .help("Quit Yappy")
-                .padding(.top, 6)
             }
+            .padding(.top, 6)
         }
     }
 
-    private func transcriptSubtitle(_ t: Transcript) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MMM d, h:mm a"
-        let dur = Int(t.durationSeconds)
-        return "\(f.string(from: t.createdAt)) • \(dur.mmSS)"
-    }
 }

@@ -8,6 +8,12 @@ enum RecordingPhase: Equatable {
     case transcribing
 }
 
+enum DictationPhase: Equatable {
+    case idle
+    case recording
+    case transcribing
+}
+
 @MainActor
 final class AppState: ObservableObject {
     static let shared = AppState()
@@ -19,6 +25,10 @@ final class AppState: ObservableObject {
     @Published var elapsedSeconds: Int = 0
     @Published var newTranscriptID: UUID?
 
+    @Published var dictationPhase: DictationPhase = .idle
+    @Published var dictationText: String = ""
+    @Published var dictationHotkey: KeyCombo = Settings.dictationHotkey
+
     private let recorder = AudioRecorder()
     private var currentRecording: Recording?
     private var tickTimer: Timer?
@@ -27,6 +37,68 @@ final class AppState: ObservableObject {
     private init() {
         transcripts = (try? TranscriptStore.shared.loadAll()) ?? []
         scheduleMeetingRefresh()
+        setupDictationHotkey()
+    }
+
+    private func setupDictationHotkey() {
+        let mgr = HotkeyManager.shared
+        mgr.onPress = { [weak self] in
+            Task { @MainActor in await self?.startDictation() }
+        }
+        mgr.onRelease = { [weak self] in
+            Task { @MainActor in await self?.finishDictation() }
+        }
+        mgr.onAccessibilityDenied = { [weak self] msg in
+            self?.lastError = msg
+        }
+        mgr.start()
+
+        NotificationCenter.default.addObserver(
+            forName: .dictationHotkeyChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.dictationHotkey = Settings.dictationHotkey
+            }
+        }
+    }
+
+    func updateDictationHotkey(_ combo: KeyCombo) {
+        Settings.dictationHotkey = combo
+        dictationHotkey = combo
+    }
+
+    func startDictation() async {
+        guard phase == .idle else { return }
+        guard dictationPhase == .idle else { return }
+        do {
+            try await DictationService.shared.start()
+            dictationPhase = .recording
+        } catch {
+            lastError = error.localizedDescription
+            dictationPhase = .idle
+        }
+    }
+
+    func finishDictation() async {
+        guard dictationPhase == .recording else { return }
+        dictationPhase = .transcribing
+        do {
+            let raw = try await DictationService.shared.stopAndTranscribe()
+            if !raw.isEmpty {
+                let cleaned = await DictationCleaner.clean(raw)
+                dictationText = cleaned
+                SystemPaste.paste(cleaned)
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+        dictationPhase = .idle
+    }
+
+    func copyDictation() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(dictationText, forType: .string)
     }
 
     var isRecording: Bool {
@@ -88,6 +160,57 @@ final class AppState: ObservableObject {
         guard let idx = transcripts.firstIndex(where: { $0.id == id }) else { return }
         transcripts[idx].title = title
         try? TranscriptStore.shared.rename(id: id, title: title)
+    }
+
+    /// Export the given transcripts as .md files in ~/Documents/Yappy Exports/
+    /// and reveal the folder in Finder. Returns the number of files written.
+    @discardableResult
+    func exportTranscripts(ids: Set<UUID>) -> Int {
+        let selected = transcripts.filter { ids.contains($0.id) }
+        guard !selected.isEmpty else { return 0 }
+
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("Yappy Exports", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            lastError = "Could not create export folder: \(error.localizedDescription)"
+            return 0
+        }
+
+        var written = 0
+        for transcript in selected {
+            let url = Self.uniqueExportURL(in: dir, title: transcript.title)
+            do {
+                try transcript.markdown.write(to: url, atomically: true, encoding: .utf8)
+                written += 1
+            } catch {
+                lastError = "Failed to export \(transcript.title): \(error.localizedDescription)"
+            }
+        }
+
+        if written > 0 {
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+        }
+        return written
+    }
+
+    private static func uniqueExportURL(in dir: URL, title: String) -> URL {
+        let base = sanitizeFilename(title)
+        var candidate = dir.appendingPathComponent("\(base).md")
+        var n = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(base)-\(n).md")
+            n += 1
+        }
+        return candidate
+    }
+
+    private static func sanitizeFilename(_ raw: String) -> String {
+        let banned: Set<Character> = ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]
+        let cleaned = String(raw.map { banned.contains($0) ? "-" : $0 })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Untitled" : cleaned
     }
 
     // MARK: - Private

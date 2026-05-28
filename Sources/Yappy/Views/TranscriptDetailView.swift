@@ -5,7 +5,10 @@ struct TranscriptDetailView: View {
     let onClose: () -> Void
     @State private var copied = false
     @State private var editedTitle: String
+    @State private var showAllAttendees = false
     @FocusState private var titleFocused: Bool
+
+    private static let attendeePreviewCount = 3
 
     init(transcript: Transcript, onClose: @escaping () -> Void) {
         self.transcript = transcript
@@ -80,19 +83,39 @@ struct TranscriptDetailView: View {
     // MARK: - Attendees
 
     private var attendeeStrip: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let total = transcript.attendees.count
+        let limit = Self.attendeePreviewCount
+        let visible: [String] = (showAllAttendees || total <= limit)
+            ? transcript.attendees
+            : Array(transcript.attendees.prefix(limit))
+        let hiddenCount = total - visible.count
+
+        return VStack(alignment: .leading, spacing: 6) {
             Text("Attendees")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
                 .tracking(0.5)
             FlowLayout(spacing: 6) {
-                ForEach(transcript.attendees, id: \.self) { name in
+                ForEach(visible, id: \.self) { name in
                     Text(name)
                         .font(.system(size: 11))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                if total > limit {
+                    Button {
+                        showAllAttendees.toggle()
+                    } label: {
+                        Text(showAllAttendees ? "Show fewer" : "+\(hiddenCount) more")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(showAllAttendees ? "Hide extra attendees" : "Show all \(total) attendees")
                 }
             }
         }

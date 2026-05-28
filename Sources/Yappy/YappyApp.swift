@@ -36,7 +36,158 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = NSHostingController(rootView: PopoverView())
 
         observePhase()
+        observeDictation()
         startMenuBarTimer()
+
+        // Pre-warm the Whisper pipeline in the background so the first
+        // dictation / transcription doesn't pay the 10-30s model-load cost.
+        Task.detached(priority: .utility) {
+            await Transcriber.shared.preload()
+        }
+    }
+
+    private func observeDictation() {
+        let state = AppState.shared
+        Task { @MainActor in
+            var previous: DictationPhase = .idle
+            for await _ in state.$dictationPhase.values {
+                let current = state.dictationPhase
+                switch (previous, current) {
+                case (.idle, .recording):
+                    self.showDictationPanel(text: "Listening…", color: .systemRed)
+                case (.recording, .transcribing):
+                    self.updateDictationPanel(text: "Transcribing…", color: .systemOrange)
+                case (_, .idle):
+                    self.hideDictationPanel()
+                default: break
+                }
+                previous = current
+            }
+        }
+    }
+
+    // MARK: - Dictation overlay
+
+    private var dictationPanel: NSPanel?
+    private var dictationLabel: NSTextField?
+    private var dictationDot: NSView?
+    private var dictationPulseTimer: Timer?
+    private var dictationPulseUp = false
+
+    private func showDictationPanel(text: String, color: NSColor) {
+        hideDictationPanel()
+        guard let button = statusItem.button,
+              let buttonWindow = button.window else { return }
+
+        let labelView = NSTextField(labelWithString: text)
+        labelView.font = .systemFont(ofSize: 12.5, weight: .medium)
+        labelView.textColor = .white
+        labelView.backgroundColor = .clear
+        labelView.isBordered = false
+        labelView.lineBreakMode = .byClipping
+        // Size to the longest label we'll ever swap in so updates don't clip.
+        let sizingProbe = NSTextField(labelWithString: "Transcribing…")
+        sizingProbe.font = labelView.font
+        let labelSize = sizingProbe.intrinsicContentSize
+
+        let dotSize: CGFloat = 8
+        let dotSpacing: CGFloat = 8
+        let hPad: CGFloat = 14
+        let vPad: CGFloat = 9
+        let panelW = hPad + dotSize + dotSpacing + labelSize.width + hPad
+        let panelH = labelSize.height + vPad * 2
+
+        let btnFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let originX = btnFrame.midX - panelW / 2
+        let originY = btnFrame.minY - panelH - 6
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: originX, y: originY, width: panelW, height: panelH),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.level = .statusBar
+        panel.ignoresMouseEvents = true
+        panel.alphaValue = 0
+
+        let bg = NSView(frame: NSRect(origin: .zero, size: CGSize(width: panelW, height: panelH)))
+        bg.wantsLayer = true
+        bg.layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.92).cgColor
+        bg.layer?.cornerRadius = 9
+
+        let dot = NSView(frame: NSRect(x: hPad, y: (panelH - dotSize) / 2, width: dotSize, height: dotSize))
+        dot.wantsLayer = true
+        dot.layer?.backgroundColor = color.cgColor
+        dot.layer?.cornerRadius = dotSize / 2
+        bg.addSubview(dot)
+
+        labelView.frame = NSRect(
+            x: hPad + dotSize + dotSpacing,
+            y: vPad,
+            width: labelSize.width,
+            height: labelSize.height
+        )
+        bg.addSubview(labelView)
+        panel.contentView = bg
+
+        panel.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            panel.animator().alphaValue = 1
+        }
+
+        dictationPanel = panel
+        dictationLabel = labelView
+        dictationDot = dot
+        startDictationPulse()
+    }
+
+    private func updateDictationPanel(text: String, color: NSColor) {
+        dictationLabel?.stringValue = text
+        dictationDot?.layer?.backgroundColor = color.cgColor
+    }
+
+    private func hideDictationPanel() {
+        stopDictationPulse()
+        guard let panel = dictationPanel else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.2
+            panel.animator().alphaValue = 0
+        }, completionHandler: {
+            panel.orderOut(nil)
+        })
+        dictationPanel = nil
+        dictationLabel = nil
+        dictationDot = nil
+    }
+
+    private func startDictationPulse() {
+        stopDictationPulse()
+        dictationPulseUp = true
+        dictationPulseTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let dot = self.dictationDot, let layer = dot.layer else { return }
+                let step: CGFloat = 0.06
+                var alpha = CGFloat(layer.opacity)
+                if self.dictationPulseUp {
+                    alpha = min(1.0, alpha + step)
+                    if alpha >= 1.0 { self.dictationPulseUp = false }
+                } else {
+                    alpha = max(0.3, alpha - step)
+                    if alpha <= 0.3 { self.dictationPulseUp = true }
+                }
+                layer.opacity = Float(alpha)
+            }
+        }
+    }
+
+    private func stopDictationPulse() {
+        dictationPulseTimer?.invalidate()
+        dictationPulseTimer = nil
+        dictationDot?.layer?.opacity = 1
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
