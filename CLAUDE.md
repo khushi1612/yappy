@@ -53,7 +53,8 @@ The user is **Khushi Sharma**, a Bloomreach technical writer. This is a personal
     ├── Models/
     │   ├── Recording.swift                # micURL, systemURL, mixURL, attendees, startedAt, endedAt
     │   ├── Transcript.swift               # id, title, segments[], attendees[], plainText computed
-    │   └── Meeting.swift                  # title, time, joinURL?, platform, attendees, isPast/isHappeningNow
+    │   ├── Meeting.swift                  # title, time, joinURL?, platform, attendees, isPast/isHappeningNow
+    │   └── Dictation.swift                # id, text, createdAt — entries stored in encrypted dictation history
     ├── Services/
     │   ├── AudioRecorder.swift            # ScreenCaptureKit + AVAudioEngine, writes mic.wav + system.wav, mixes to mix.wav
     │   ├── Transcriber.swift              # WhisperKit wrapper; transcribes mic + system separately, merges by timestamp, tags speakers
@@ -79,12 +80,14 @@ Additional services for dictation:
 - `Services/DictationService.swift` — mic-only recorder. **Does NOT use voice processing** (over-suppressed user voice, see *Known crashes*). Writes a transient WAV under `Application Support/Yappy/Dictation/`, transcribes via `Transcriber.shared.transcribeSingleStream(audioPath:)`, deletes the file. Logs to `~/Library/Logs/Yappy/dictation.log`.
 - `Services/DictationCleaner.swift` — runs the 5 cleanup rules (grammar, fillers, paragraphs, preserve tone, punctuation) through Apple's `FoundationModels.LanguageModelSession`. Falls back to raw text if unavailable.
 - `Services/SystemPaste.swift` — saves the current pasteboard, sets the cleaned text, posts a synthetic ⌘V at `cgAnnotatedSessionEventTap` level, restores the original pasteboard 250 ms later.
+- `Services/DictationStore.swift` — encrypted single-file store for dictation history. AES-GCM via the same `EncryptionService.shared` key as transcripts; blob lives at `Application Support/Yappy/Dictation/dictations.enc`. API: `loadAll()`, `save(_:)`, `delete(_:)`.
 
 User-facing data lives at `~/Library/Application Support/Yappy/`:
 - `Transcripts/transcripts.enc` — AES-GCM ciphertext, single file, all transcripts
-- `Transcripts/.key.bin` — 32-byte symmetric key, mode 600, excluded from backup
+- `Transcripts/.key.bin` — 32-byte symmetric key, mode 600, excluded from backup (shared by DictationStore)
 - `Recordings/` — temporary WAVs while recording; auto-deleted after transcription
-- `Dictation/` — transient mic WAVs for dictation; deleted immediately after each transcription
+- `Dictation/dictations.enc` — AES-GCM ciphertext, single file, dictation history (id + text + createdAt per entry)
+- `Dictation/<stamp>.wav` — transient mic WAVs while dictating; deleted immediately after each transcription
 - `models/argmaxinc/whisperkit-coreml/openai_whisper-base.en/` — WhisperKit's CoreML model cache. **Never under ~/Documents** (TCC trap).
 
 Diagnostic logs at `~/Library/Logs/Yappy/`:
@@ -108,6 +111,17 @@ tccutil reset Microphone com.local.yappy
 tccutil reset Accessibility com.local.yappy
 open /Applications/Yappy.app
 ```
+
+**Commit locally after every working iteration.** `~/Yappy` is a git repository (branch `main`). Once a change set is verified working, stage the relevant source/doc files (skip `*.swift.bak` and the `Yappy.app/` build output, which is already gitignored) and commit. This is the canonical rollback path — no need for ad-hoc `.bak` copies.
+
+```sh
+cd ~/Yappy
+git status                                 # review what changed
+git add Sources/Yappy/... CLAUDE.md ...    # stage by name; avoid `git add -A` (catches Yappy.app/ etc.)
+git commit -m "<short imperative summary>" # match existing commit-message style
+```
+
+Existing commit-message style is short capitalized sentences in the imperative mood, no Conventional Commits prefix. Bigger changes get a body explaining sections; small fixes are single-line.
 
 After running this, the user should:
 1. Click the menu bar icon → **Start recording** → Allow Microphone prompt
@@ -196,8 +210,8 @@ Separate from meeting recording. Push-to-talk only.
 4. User releases. `onRelease` → `AppState.finishDictation()` → pill text changes to "Transcribing…" (orange dot).
 5. `DictationService.stopAndTranscribe()` calls `Transcriber.shared.transcribeSingleStream(audioPath:)` (single-stream, no speaker tagging), returns joined text.
 6. `DictationCleaner.clean(_:)` runs the 5 rules through Apple Foundation Models. On any error, returns raw text.
-7. Cleaned text is set on `AppState.dictationText` (in-app text box reference) AND pasted into whatever text field has focus via `SystemPaste.paste(_:)`.
-8. Pill fades out.
+7. Cleaned text is wrapped in a `Dictation(text:createdAt:)`, persisted via `DictationStore.shared.save(_:)`, prepended to `AppState.dictations`, AND pasted into whatever text field has focus via `SystemPaste.paste(_:)`.
+8. Pill fades out. The `DictationTabView` immediately shows the new entry at the top of its date-grouped list (Today section), each row carrying its `h:mm a` timestamp plus Copy and Trash icons.
 
 **Pre-warming**: `Transcriber.shared.preload()` is fired on a `Task.detached(priority: .utility)` at app launch. The model is loaded into memory + ANE-compiled in the background so the first dictation isn't held up by the 10–30 s cold-load cost.
 
@@ -229,7 +243,11 @@ Honor these unless the user explicitly changes their mind.
 - **Quit button** at bottom-right of popover: small **red bordered-prominent button labeled "Quit"** (text only, no icon).
 - **Popover sections**: record button at top, *Today's meetings* section (scrollable, max ~220 px tall), *Go to* section with two side-by-side bordered buttons (**Transcripts**, **Dictation**) and Quit. The popover does NOT list recent transcripts inline anymore — that lives in the unified window's Transcripts tab.
 - **Error display**: orange triangle banner at the **top** of the popover (not a tiny line at the bottom), with an X to dismiss.
-- **Unified window** (`MainView`): `NavigationSplitView` with sidebar (Meetings / Transcripts / Dictation) and detail. Single window, deduped via `MainWindowManager`. Opened from the popover's "Go to" buttons. The Transcripts shortcut deep-links to the Transcripts tab; the Dictation shortcut deep-links to the Dictation tab via `MainWindowController.shared.section`. The Transcripts tab in this window has the full multi-select + Select all + Export selected workflow (no separate library window — `LibraryWindowManager` was removed).
+- **Unified window** (`MainView`): `NavigationSplitView` with sidebar (Meetings / Transcripts / Dictation) and detail. Single window, deduped via `MainWindowManager`. Opened from the popover's "Go to" buttons. The Transcripts shortcut deep-links to the Transcripts tab; the Dictation shortcut deep-links to the Dictation tab via `MainWindowController.shared.section`.
+- **Transcripts tab — two modes**:
+  - **Browse (default)**: tap a row to open that transcript in its own window. A copy icon (`doc.on.doc`, flips to ✓ briefly when clicked) sits at the right of each row and copies the transcript text. No checkboxes, no Select all. Header shows just the title and an **Export** button.
+  - **Export**: triggered by the Export button. Checkboxes appear on each row (tap row toggles selection), header swaps to **Select all / Deselect all** + **Done**, footer surfaces "N selected" + **Export selected** which writes `<title>.md` files to `~/Documents/Yappy Exports/` and reveals the folder in Finder. Done returns to browse mode.
+  - Both modes preserve date-grouped section headers (Today / Yesterday / full date).
 - **Transcript view**: opens in its own resizable `NSWindow` (one window per transcript, focuses existing if reopening). Layout: editable title (plain `TextField`, styled as heading — click to rename, saves on Return or focus-loss via `AppState.renameTranscript`), **Copy** button + **X** close button top-right, attendee chips below header, scrollable timestamped segments below that. Speaker labels: **You** in accent color, **Others** in orange.
 - **Attendee chips**: show the first 3 by default. If more, append a `+N more` capsule (accent-tinted) that toggles to "Show fewer" when clicked. State held in `TranscriptDetailView.@State showAllAttendees`.
 - **Dictation pill** (push-to-talk overlay): borderless `NSPanel` (dark rounded pill, `.statusBar` level, `ignoresMouseEvents = true`) that appears just below the menu bar icon while the hotkey is held. Layout: small color-coded dot (red while listening, orange while transcribing) that **pulses** opacity 0.3↔1.0 every 50 ms, plus a label ("Listening…" → "Transcribing…"). Pre-sized for the longer label so the swap doesn't clip. Driven by `AppDelegate.observeDictation()` watching `state.$dictationPhase`.
@@ -287,3 +305,6 @@ If a change affects:
 - **2026-05-28** — Dictation cleanup: new `Services/DictationCleaner.swift` runs the user's 5 rules (grammar/typos, fillers, paragraphs, preserve tone, punctuation) through Apple `FoundationModels.LanguageModelSession` on macOS 26+. Falls back to raw text if Apple Intelligence isn't enabled or the call fails.
 - **2026-05-28** — Whisper model swapped to `openai_whisper-base.en` (English-only, ~145 MB, ~3× faster than `small.en`). Tried `small` (multilingual) briefly for Slovenian support but quality was poor; reverted to English-only fast model. Old `small`/`small.en` model dirs deleted to reclaim ~953 MB.
 - **2026-05-28** — Attendee strip in `TranscriptDetailView` now shows first 3 chips by default with a `+N more` capsule that toggles to "Show fewer" when expanded.
+- **2026-05-28** — Dictation history persisted: new `Models/Dictation.swift` + `Services/DictationStore.swift` (encrypted, AES-GCM, single blob at `Application Support/Yappy/Dictation/dictations.enc`, shares the existing transcript key). Replaced the single ephemeral `dictationText` with a `dictations: [Dictation]` array. `DictationTabView` rebuilt as a date-grouped, timestamped list with Copy + Delete per row.
+- **2026-05-28** — Transcripts export flow tightened: browse-mode is the default (tap row to open, copy icon per row, no checkboxes). An **Export** button toggles into export-mode where checkboxes, Select all, Done, and the Export selected footer appear. Removes the always-visible checkbox UX that was the prior default.
+- **2026-05-28** — Build workflow: `git commit` is now part of the standard rebuild sequence (see *Build / install / relaunch workflow*). Working iterations should land as a commit on `main` so `git checkout` is the canonical rollback path; no more ad-hoc `.swift.bak` snapshots.
