@@ -210,7 +210,7 @@ The next launch generates a new encryption key and empty stores. Deleted data ca
 | Permission prompt loops even though toggle is ON | Run the `tccutil reset` commands in the *Permission loop* section above. |
 | Calendar list is empty | Make sure your Google account is connected in System Settings → Internet Accounts and that Calendar access is granted. Click the ↺ refresh icon. |
 | Dictation hotkey does nothing | Grant Accessibility (System Settings → Privacy & Security → Accessibility), then **quit and relaunch Yappy**. Tail `~/Library/Logs/Yappy/hotkey.log` to see what events the monitor is receiving. |
-| Dictation transcribes as "Blank audio" | Hold the hotkey for at least half a second. Quick taps capture no usable audio. |
+| Dictation produces no text | Hold the hotkey for at least half a second while speaking. Quick taps capture no usable audio and the result is silently discarded. |
 | Transcription is very slow | `base.en` runs on the Apple Neural Engine. On Intel, swap the model name in `Sources/Yappy/Services/Transcriber.swift` to `openai_whisper-tiny.en`. |
 | Menu bar icon is very faint | The icon is a template image; it renders white on dark menu bars and black on light ones — this is correct behavior. |
 
