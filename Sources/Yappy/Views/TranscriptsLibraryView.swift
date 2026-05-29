@@ -7,6 +7,7 @@ struct TranscriptsLibraryView: View {
     @State private var selected: Set<UUID> = []
     @State private var lastExportCount: Int?
     @State private var copiedID: UUID?
+    @State private var pendingDelete: Transcript?
 
     private var allSelected: Bool {
         !state.transcripts.isEmpty && selected.count == state.transcripts.count
@@ -21,6 +22,22 @@ struct TranscriptsLibraryView: View {
                 Divider()
                 exportFooter
             }
+        }
+        .confirmationDialog(
+            pendingDelete.map { "Delete \"\($0.title)\"?" } ?? "Delete transcript?",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                if let t = pendingDelete { state.deleteTranscript(t) }
+                pendingDelete = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("This permanently removes the transcript from Yappy. Exported Markdown files are not affected.")
         }
     }
 
@@ -164,6 +181,18 @@ struct TranscriptsLibraryView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Copy transcript text")
+
+                Button {
+                    pendingDelete = t
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Delete transcript")
             }
         }
         .padding(.horizontal, 16)

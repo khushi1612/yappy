@@ -190,6 +190,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictationDot?.layer?.opacity = 1
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Fired when the user clicks the Dock-pinned alias of Yappy while it's
+        // already running. Open the unified window on the Transcripts tab —
+        // this is the user's "go to my stuff" gesture, distinct from the
+        // menu-bar icon which toggles the popover.
+        MainWindowManager.shared.open(initialSection: .transcripts)
+        return false
+    }
+
     @objc private func togglePopover(_ sender: AnyObject?) {
         guard let button = statusItem.button else { return }
         if popover.isShown {

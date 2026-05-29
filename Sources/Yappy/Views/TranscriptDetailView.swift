@@ -5,7 +5,10 @@ struct TranscriptDetailView: View {
     let onClose: () -> Void
     @State private var copied = false
     @State private var editedTitle: String
+    @State private var savedTitle: String
     @State private var showAllAttendees = false
+    @State private var showRenamedToast = false
+    @State private var confirmingDelete = false
     @FocusState private var titleFocused: Bool
 
     private static let attendeePreviewCount = 3
@@ -14,20 +17,57 @@ struct TranscriptDetailView: View {
         self.transcript = transcript
         self.onClose = onClose
         self._editedTitle = State(initialValue: transcript.title)
+        self._savedTitle = State(initialValue: transcript.title)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            Divider()
-            if !transcript.attendees.isEmpty {
-                attendeeStrip
+        ZStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 0) {
+                header
                 Divider()
+                if !transcript.attendees.isEmpty {
+                    attendeeStrip
+                    Divider()
+                }
+                segmentList
             }
-            segmentList
+            .contentShape(Rectangle())
+            // Tapping anywhere outside the title field commits the rename.
+            .onTapGesture { if titleFocused { titleFocused = false } }
+
+            if showRenamedToast {
+                renamedToast
+                    .padding(.top, 12)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
         .frame(minWidth: 540, minHeight: 380)
         .onAppear { AppState.shared.markTranscriptSeen(transcript.id) }
+        .confirmationDialog(
+            "Delete \"\(savedTitle)\"?",
+            isPresented: $confirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                AppState.shared.deleteTranscript(transcript)
+                onClose()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently removes the transcript from Yappy. Exported Markdown files are not affected.")
+        }
+    }
+
+    private var renamedToast: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+            Text("Renamed")
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.78), in: Capsule())
     }
 
     // MARK: - Header
@@ -39,11 +79,12 @@ struct TranscriptDetailView: View {
                     .font(.system(size: 17, weight: .semibold))
                     .textFieldStyle(.plain)
                     .focused($titleFocused)
-                    .onSubmit { saveTitle() }
+                    .onSubmit { titleFocused = false }
+                    .onExitCommand { editedTitle = savedTitle; titleFocused = false }
                     .onChange(of: titleFocused) { _, focused in
                         if !focused { saveTitle() }
                     }
-                    .help("Click to rename")
+                    .help("Click to rename. Press Return or click outside to save.")
                 Text(subtitle)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
@@ -57,6 +98,17 @@ struct TranscriptDetailView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
+            Button {
+                confirmingDelete = true
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help("Delete transcript")
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .semibold))
@@ -146,9 +198,15 @@ struct TranscriptDetailView: View {
 
     private func saveTitle() {
         let trimmed = editedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { editedTitle = transcript.title; return }
-        guard trimmed != transcript.title else { return }
+        if trimmed.isEmpty { editedTitle = savedTitle; return }
+        guard trimmed != savedTitle else { return }
         AppState.shared.renameTranscript(id: transcript.id, title: trimmed)
+        savedTitle = trimmed
+        editedTitle = trimmed
+        withAnimation(.easeInOut(duration: 0.2)) { showRenamedToast = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            withAnimation(.easeInOut(duration: 0.25)) { showRenamedToast = false }
+        }
     }
 
     private func copy() {
