@@ -114,6 +114,8 @@ open /Applications/Yappy.app
 
 **Update CLAUDE.md with every major decision before committing.** This file is the canonical context for future sessions — if a change introduces a new file, permission, UI convention, dependency, gotcha, or reverses a prior decision, edit the relevant section above (not the bottom) and add a dated one-line entry to *Recent change log*. Skip CLAUDE.md updates only for trivial fixes (typos, single-line bugs). The *Maintenance protocol* section at the bottom enumerates which subsection each change-type belongs in.
 
+**Update README.md alongside CLAUDE.md whenever the change is user-visible.** README is for the user / outside readers; CLAUDE.md is for future sessions. They drift apart fast. Any time you touch CLAUDE.md for a user-visible change — a new permission, a new UI surface, a new daily-use action, a dependency or model change, anything that affects setup or troubleshooting — also revise the corresponding section of README.md in the same commit. Skip README.md only for changes that are purely internal (refactors, debugging hooks, code-only invariants).
+
 **Commit locally after every working iteration.** `~/Yappy` is a git repository (branch `main`). Once a change set is verified working AND CLAUDE.md is up to date, stage the relevant source/doc files (skip `*.swift.bak` and the `Yappy.app/` build output, which is already gitignored) and commit. This is the canonical rollback path — no need for ad-hoc `.bak` copies.
 
 ```sh
@@ -281,7 +283,8 @@ When introducing a non-trivial change:
 
 1. **Edit the relevant section above** — file layout, UI conventions, open issues, etc. Don't tack new info onto the bottom unless it doesn't fit elsewhere.
 2. **Add an entry to *Recent change log* below** with the date and a one-line summary.
-3. Keep the doc concise: this is reference, not a journal. Trim entries that are no longer accurate.
+3. **If the change is user-visible, update README.md in the same commit.** User-visible = anything that affects setup, permissions, daily-use actions, troubleshooting, the model, or the limitations list. Internal-only changes (refactors, debugging hooks) don't need README.md edits.
+4. Keep the doc concise: this is reference, not a journal. Trim entries that are no longer accurate.
 
 If a change affects:
 - New file or directory → update *Project layout*
