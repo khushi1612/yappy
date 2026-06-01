@@ -57,6 +57,28 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let writeQueue = DispatchQueue(label: "yappy.audio.write")
 
+    // Frame counters (mutated only on writeQueue) so the diagnostic log can
+    // show how much audio each stream actually captured. A system count of 0
+    // means ScreenCaptureKit started but delivered no audio buffers — the
+    // long-standing "Others side is always empty" bug.
+    private var micFramesWritten: Int64 = 0
+    private var systemFramesWritten: Int64 = 0
+    // Peak absolute sample amplitude (0.0–1.0) seen on each stream, so the
+    // diagnostic log can distinguish "captured real sound" from "captured
+    // continuous silence" (frame counts alone can't — SCStream emits buffers
+    // even when nothing is playing). Mutated only on writeQueue.
+    private var micPeak: Float = 0
+    private var systemPeak: Float = 0
+
+    // One-time diagnostic markers for the system-audio path, so we can tell
+    // (from diagnostic.log) whether the SCStream audio callback ever fires and,
+    // if it does, where the buffer gets dropped. Touched only on the serial
+    // audio sample-handler queue. Reset at the top of each start().
+    private var sysAudioCallbackSeen = false
+    private var sysLoggedPcmNil = false
+    private var sysLoggedConverterNil = false
+    private var sysLoggedConvertNil = false
+
     private var recordingsDir: URL {
         let dir = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -84,6 +106,16 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         await tearDownAll()
+        writeQueue.sync {
+            self.micFramesWritten = 0
+            self.systemFramesWritten = 0
+            self.micPeak = 0
+            self.systemPeak = 0
+        }
+        sysAudioCallbackSeen = false
+        sysLoggedPcmNil = false
+        sysLoggedConverterNil = false
+        sysLoggedConvertNil = false
         Self.debugLog("tearDownAll() ok")
 
         let micGranted = await AVCaptureDevice.requestAccess(for: .audio)
@@ -167,11 +199,22 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         stream = nil
 
-        // Flush AVAudioFile by releasing references on the write queue.
+        // Flush AVAudioFile by releasing references on the write queue. The
+        // sync barrier guarantees every pending write (and its counter bump)
+        // has run, so the frame totals below are accurate.
+        var micFrames: Int64 = 0
+        var sysFrames: Int64 = 0
+        var micPk: Float = 0
+        var sysPk: Float = 0
         writeQueue.sync {
             self.micFile = nil
             self.systemFile = nil
+            micFrames = self.micFramesWritten
+            sysFrames = self.systemFramesWritten
+            micPk = self.micPeak
+            sysPk = self.systemPeak
         }
+        Self.debugLog("stop(): captured mic=\(micFrames) frames (\(String(format: "%.1f", Double(micFrames) / 16_000))s, peak=\(String(format: "%.4f", micPk))), system=\(sysFrames) frames (\(String(format: "%.1f", Double(sysFrames) / 16_000))s, peak=\(String(format: "%.4f", sysPk)))")
 
         guard let micURL = pendingMicURL,
               let sysURL = pendingSystemURL,
@@ -202,15 +245,15 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func startMicCapture() throws {
         let input = audioEngine.inputNode
-        // Route the mic through AUVoiceProcessing so macOS's built-in echo
-        // cancellation removes speaker leakage from the mic stream. Without
-        // this, anything coming out of the speakers gets re-captured by the
-        // mic and tagged "You" in the transcript.
-        do {
-            try input.setVoiceProcessingEnabled(true)
-        } catch {
-            Self.debugLog("setVoiceProcessingEnabled failed: \(error) — continuing without AEC")
-        }
+        // NOTE: We deliberately do NOT call setVoiceProcessingEnabled(true)
+        // here. AUVoiceProcessing's AEC/AGC/noise-suppression over-suppresses
+        // the captured mic stream to near-silence, so Whisper sees blank audio
+        // and the entire "You" side of the transcript comes back empty. This is
+        // the same failure that broke dictation (see DictationService + the
+        // "AEC over-suppressed dictation" note in CLAUDE.md). Speaker leakage
+        // (mic re-capturing meeting audio when the user isn't on headphones) is
+        // instead handled downstream by the energy-envelope gate in Transcriber
+        // (filterMicLeakage). Do not re-enable voice processing here.
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0 else {
             throw RecorderError.missingFile
@@ -228,7 +271,20 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
               let converted = Self.convert(buffer: buffer, with: converter) else { return }
         writeQueue.async { [weak self] in
             try? self?.micFile?.write(from: converted)
+            self?.micFramesWritten += Int64(converted.frameLength)
+            self?.micPeak = max(self?.micPeak ?? 0, Self.peak(of: converted))
         }
+    }
+
+    /// Largest absolute sample value in a mono float32 buffer (0.0–1.0).
+    private static func peak(of buffer: AVAudioPCMBuffer) -> Float {
+        guard let ch = buffer.floatChannelData?[0] else { return 0 }
+        var m: Float = 0
+        for i in 0..<Int(buffer.frameLength) {
+            let a = abs(ch[i])
+            if a > m { m = a }
+        }
+        return m
     }
 
     // MARK: - System audio (ScreenCaptureKit)
@@ -244,6 +300,7 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             throw Self.classifySCError(error)
         }
         guard let display = content.displays.first else { throw RecorderError.noDisplay }
+        Self.debugLog("SC content: \(content.displays.count) display(s), \(content.applications.count) app(s); using display \(display.width)x\(display.height)")
 
         let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
         let config = SCStreamConfiguration()
@@ -251,10 +308,14 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         config.excludesCurrentProcessAudio = true
         config.sampleRate = 48_000
         config.channelCount = 2
-        // Minimal video settings — required even for audio-only streams.
-        config.width = 2
-        config.height = 2
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        // We only want audio, but SCStream still needs a sane video config to
+        // keep its capture pipeline running — a degenerate 2x2 @ 1 fps stream
+        // can start without error yet never deliver audio sample buffers. Use a
+        // small but non-degenerate frame and a modest depth so audio flows.
+        config.width = 320
+        config.height = 180
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 6) // ~6 fps; video frames are discarded
+        config.queueDepth = 6
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -308,13 +369,32 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
-        guard outputType == .audio,
-              CMSampleBufferIsValid(sampleBuffer),
-              let buffer = Self.pcmBuffer(from: sampleBuffer) else { return }
-        guard let converter = systemConverterForFormat(buffer.format) else { return }
-        guard let converted = Self.convert(buffer: buffer, with: converter) else { return }
+        // Video frames arrive on a separate queue; we only need audio.
+        guard outputType == .audio else { return }
+
+        // The .audio callbacks are serialized on a single sample-handler queue,
+        // so touching these one-time flags here is race-free.
+        if !sysAudioCallbackSeen {
+            sysAudioCallbackSeen = true
+            Self.debugLog("system audio: first .audio callback received")
+        }
+        guard CMSampleBufferIsValid(sampleBuffer) else { return }
+        guard let buffer = Self.pcmBuffer(from: sampleBuffer) else {
+            if !sysLoggedPcmNil { sysLoggedPcmNil = true; Self.debugLog("system audio: pcmBuffer() returned nil") }
+            return
+        }
+        guard let converter = systemConverterForFormat(buffer.format) else {
+            if !sysLoggedConverterNil { sysLoggedConverterNil = true; Self.debugLog("system audio: converter init failed for format \(buffer.format)") }
+            return
+        }
+        guard let converted = Self.convert(buffer: buffer, with: converter) else {
+            if !sysLoggedConvertNil { sysLoggedConvertNil = true; Self.debugLog("system audio: convert() returned nil") }
+            return
+        }
         writeQueue.async { [weak self] in
             try? self?.systemFile?.write(from: converted)
+            self?.systemFramesWritten += Int64(converted.frameLength)
+            self?.systemPeak = max(self?.systemPeak ?? 0, Self.peak(of: converted))
         }
     }
 
@@ -342,30 +422,22 @@ final class AudioRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let format = AVAudioFormat(streamDescription: &asbdCopy) else { return nil }
 
         let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
         buffer.frameLength = frameCount
 
-        var blockBuffer: CMBlockBuffer?
-        var audioBufferList = AudioBufferList()
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        // Copy directly into the AVAudioPCMBuffer's audio buffer list. Unlike the
+        // hand-rolled AudioBufferList approach, this correctly handles ScreenCaptureKit's
+        // 2-channel NON-INTERLEAVED Float32 layout (which needs an ABL with one buffer
+        // per channel — a single-buffer ABL fails with kCMSampleBufferError_ArrayTooSmall
+        // and was why system audio always came back empty).
+        let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: &audioBufferList,
-            bufferListSize: MemoryLayout<AudioBufferList>.size,
-            blockBufferAllocator: nil,
-            blockBufferMemoryAllocator: nil,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            blockBufferOut: &blockBuffer
+            at: 0,
+            frameCount: Int32(frameCount),
+            into: buffer.mutableAudioBufferList
         )
         guard status == noErr else { return nil }
-
-        let abl = UnsafeMutableAudioBufferListPointer(&audioBufferList)
-        let mutableABL = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-        guard let dst = mutableABL[0].mData,
-              let src = abl[0].mData else { return nil }
-        let size = Int(abl[0].mDataByteSize)
-        memcpy(dst, src, size)
-        mutableABL[0].mDataByteSize = UInt32(size)
         return buffer
     }
 

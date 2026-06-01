@@ -11,7 +11,9 @@ struct TranscriptSegment: Codable, Hashable, Identifiable {
     var id: UUID = UUID()
     var startSeconds: Double
     var endSeconds: Double
-    var speaker: Speaker
+    /// nil = untagged (the current flat, single-pass transcript). Older
+    /// transcripts recorded before 2026-06-01 still carry .you / .others.
+    var speaker: Speaker?
     var text: String
 
     var formattedStart: String {
@@ -57,7 +59,12 @@ struct Transcript: Identifiable, Codable, Hashable {
     var plainText: String {
         if segments.isEmpty { return "" }
         return segments
-            .map { "[\($0.formattedStart)] \($0.speaker.displayName): \($0.text)" }
+            .map { seg in
+                if let name = seg.speaker?.displayName {
+                    return "[\(seg.formattedStart)] \(name): \(seg.text)"
+                }
+                return "[\(seg.formattedStart)] \(seg.text)"
+            }
             .joined(separator: "\n")
     }
 
@@ -76,7 +83,11 @@ struct Transcript: Identifiable, Codable, Hashable {
             out += "_No transcript content._\n"
         } else {
             for seg in segments {
-                out += "**\(seg.speaker.displayName)** _[\(seg.formattedStart)]_: \(seg.text)\n\n"
+                if let name = seg.speaker?.displayName {
+                    out += "**\(name)** _[\(seg.formattedStart)]_: \(seg.text)\n\n"
+                } else {
+                    out += "_[\(seg.formattedStart)]_ \(seg.text)\n\n"
+                }
             }
         }
         return out

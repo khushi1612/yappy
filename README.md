@@ -11,9 +11,9 @@ Inspired by Granola, deliberately scoped down.
 - Lives in the menu bar. Click the icon to open the popover.
 - Shows the next upcoming meeting with a live countdown right in the menu bar (e.g. *Design sync… in 12m*).
 - One button to start / stop recording. Close the popover and it keeps recording in the background.
-- Captures **system audio** (everyone on the call) and **your microphone** simultaneously.
-- Transcribes entirely on-device using [WhisperKit](https://github.com/argmaxinc/WhisperKit) with the `openai_whisper-base.en` model (~145 MB) — runs on the Apple Neural Engine.
-- Tags each segment as **You** (your mic) or **Others** (system audio) for basic speaker separation.
+- Captures **system audio** (everyone on the call) and **your microphone** simultaneously, then mixes them into one track.
+- Transcribes entirely on-device using [WhisperKit](https://github.com/argmaxinc/WhisperKit) on the Apple Neural Engine, with the high-accuracy `large-v3` model (~1.5 GB, downloaded once on first launch) for both meetings and dictation — so accented, multi-speaker, and jargon-heavy speech comes out clean.
+- Produces one **flat, timestamped transcript** of the whole conversation — everyone's words, in order, with no speaker labels. (One transcription of the mixed audio proved far more reliable than guessing who said what, which mislabeled and duplicated speech.)
 - Reads upcoming meetings from macOS Calendar (which syncs your Google / Outlook account). Shows a **Join & record** button that opens the meeting URL and starts recording in one click.
 - **Push-to-talk dictation.** Hold a configurable hotkey anywhere on your Mac (default = right-Option) → speak → release. The cleaned-up text is pasted into whatever text field has focus and saved to your dictation history. Cleanup runs through Apple's on-device Foundation Models on macOS 26+ (grammar, fillers, paragraphs, tone, punctuation).
 - **Unified window** with three tabs: Meetings, Transcripts, Dictation. Open it from the popover's *Go to* buttons, or — if you've pinned a Yappy alias to your Dock — by clicking the Dock icon (lands on the Transcripts tab).
@@ -211,7 +211,7 @@ The next launch generates a new encryption key and empty stores. Deleted data ca
 | Calendar list is empty | Make sure your Google account is connected in System Settings → Internet Accounts and that Calendar access is granted. Click the ↺ refresh icon. |
 | Dictation hotkey does nothing | Grant Accessibility (System Settings → Privacy & Security → Accessibility), then **quit and relaunch Yappy**. Tail `~/Library/Logs/Yappy/hotkey.log` to see what events the monitor is receiving. |
 | Dictation produces no text | Hold the hotkey for at least half a second while speaking. Quick taps capture no usable audio and the result is silently discarded. |
-| Transcription is very slow | `base.en` runs on the Apple Neural Engine. On Intel, swap the model name in `Sources/Yappy/Services/Transcriber.swift` to `openai_whisper-tiny.en`. |
+| Transcription is very slow | `large-v3` is large and accurate but heavier; it runs on the Apple Neural Engine. The first run after install also downloads ~1.5 GB. If you want speed over accuracy, swap `modelName` in `Sources/Yappy/Services/Transcriber.swift` to a smaller model like `openai_whisper-small.en` or `openai_whisper-base.en`. |
 | Menu bar icon is very faint | The icon is a template image; it renders white on dark menu bars and black on light ones — this is correct behavior. |
 
 Diagnostic logs live at `~/Library/Logs/Yappy/`:
@@ -278,7 +278,7 @@ Yappy/
 ## Limitations
 
 - **No real-time transcript** — meeting text appears after you stop recording. Whisper runs as a single batch pass.
-- **Basic speaker separation only** — segments are tagged as *You* (your mic) or *Others* (system audio). Two remote speakers are both labeled *Others*. True per-speaker diarization is not supported.
-- **English only** — uses the `base.en` model. Swap to a multilingual model in `Transcriber.swift` for other languages (transcription quality and speed will both change).
+- **No speaker labels** — the transcript is one flat, timestamped stream of everything said. Yappy mixes your mic and the call audio and transcribes once, so it captures everyone's words but doesn't attribute them to individual speakers.
+- **Transcription takes a couple of seconds** — `large-v3` is large and accurate but not instant; expect a short pause after you stop recording or release the dictation key.
 - **Dictation cleanup needs macOS 26+** — Foundation Models is required. On older systems, dictation still works but you get the raw Whisper output.
 - **Ad-hoc signed** — runs on the machine it was built on. Distributing to other Macs without code changes requires an Apple Developer ID ($99/year). See the permission loop section for the rebuild-and-reset dance this causes.

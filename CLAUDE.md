@@ -16,7 +16,7 @@ The user is **Khushi Sharma**, a Bloomreach technical writer. This is a personal
 | --- | --- | --- |
 | Language / UI | Swift + SwiftUI + AppKit (NSStatusItem, NSWindow, NSPopover) | Native menu-bar app, best macOS integration |
 | Build | Swift Package + `build.sh` | User does not have Xcode (only Command Line Tools); SPM + a shell script that assembles the `.app` bundle works without it |
-| Transcription | [WhisperKit](https://github.com/argmaxinc/WhisperKit) (`openai_whisper-base.en`, ~145 MB) | Pure-Swift, runs on Neural Engine. English-only by user request — they tried `small` (multilingual) but Slovenian quality was poor and they prefer fast English over multilingual. `base.en` is ~3× faster than `small.en` for typical dictation clips. |
+| Transcription | [WhisperKit](https://github.com/argmaxinc/WhisperKit), **single shared model `openai_whisper-large-v3`** (~1.5 GB) for both meetings and dictation | Pure-Swift, runs on Neural Engine. Originally `base.en` (fast, small) — but it misheard common words in dictation ("alt text"→"all text", "public"→"published") and garbled accented multi-speaker meetings. Switched everything to `large-v3` (2026-06-01, at user request) for accuracy. Preloaded at launch and kept resident so push-to-talk dictation stays responsive (on-demand loading of 1.5 GB would stall the first dictation 10–30 s). Accepted tradeoff: ~1.5 GB resident RAM while Yappy runs, and a couple seconds to transcribe each clip. First launch after install pays a one-time ~1.5 GB download. |
 | Whisper model storage | `~/Library/Application Support/Yappy/models/...` via WhisperKit's `downloadBase:` parameter | **Critical**: do NOT use the HubApi default of `~/Documents/huggingface/...` — macOS 14+ TCC silently revokes ~/Documents access on every cdhash change, manifesting as "couldn't be removed because you don't have permission". App Support is outside that gate. See *Known crashes*. |
 | Dictation cleanup | Apple Foundation Models (`LanguageModelSession`) on macOS 26+ | On-device LLM with 5 user-defined rules (grammar, fillers, paragraphs, tone, punctuation). Falls back to raw Whisper text if Apple Intelligence is disabled or call fails. |
 | Dictation paste | Save → swap → ⌘V → restore pasteboard | After dictation, `SystemPaste.paste(_:)` puts cleaned text on the pasteboard, posts a synthetic ⌘V via `CGEvent`, then restores the prior clipboard ~250 ms later. Requires Accessibility (already needed for hotkey). |
@@ -57,7 +57,7 @@ The user is **Khushi Sharma**, a Bloomreach technical writer. This is a personal
     │   └── Dictation.swift                # id, text, createdAt — entries stored in encrypted dictation history
     ├── Services/
     │   ├── AudioRecorder.swift            # ScreenCaptureKit + AVAudioEngine, writes mic.wav + system.wav, mixes to mix.wav
-    │   ├── Transcriber.swift              # WhisperKit wrapper; transcribes mic + system separately, merges by timestamp, tags speakers
+    │   ├── Transcriber.swift              # WhisperKit wrapper; large-v3 for both meetings (single untagged pass over mix.wav) and dictation
     │   ├── CalendarService.swift          # EventKit query + Zoom/Meet/Teams URL detection + attendee extraction
     │   ├── TranscriptStore.swift          # encrypted single-file index (transcripts.enc)
     │   ├── EncryptionService.swift        # AES-256-GCM, key file at .key.bin
@@ -88,7 +88,7 @@ User-facing data lives at `~/Library/Application Support/Yappy/`:
 - `Recordings/` — temporary WAVs while recording; auto-deleted after transcription
 - `Dictation/dictations.enc` — AES-GCM ciphertext, single file, dictation history (id + text + createdAt per entry)
 - `Dictation/<stamp>.wav` — transient mic WAVs while dictating; deleted immediately after each transcription
-- `models/argmaxinc/whisperkit-coreml/openai_whisper-base.en/` — WhisperKit's CoreML model cache. **Never under ~/Documents** (TCC trap).
+- `models/argmaxinc/whisperkit-coreml/openai_whisper-large-v3/` — WhisperKit's CoreML model cache (shared by meetings + dictation). **Never under ~/Documents** (TCC trap). (`openai_whisper-base.en/` may also linger from earlier versions; unused now.)
 
 Diagnostic logs at `~/Library/Logs/Yappy/`:
 - `diagnostic.log` — AudioRecorder per-step output (Screen Recording / mic init failures)
@@ -179,7 +179,7 @@ The bundle identifier is **`com.local.yappy`** (was `com.local.meetingscribe` be
 
 Originally we used Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), which is theoretically stronger (Secure Enclave on Apple Silicon). Switched to file-based key because Keychain ACL is bound to the binary signature, so every rebuild prompted the user — same root cause as the TCC issue, different symptom. For a single-user Mac with FileVault enabled, file-based key is equivalent in practice (FileVault encrypts the disk at rest; mode 600 + 700 dir blocks other users; the only attacker who can read the file is malware running as the user, which has bigger problems anyway).
 
-## Audio capture and speaker tagging
+## Audio capture and transcription
 
 `AudioRecorder` records two parallel sources:
 
@@ -188,20 +188,13 @@ Originally we used Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), wh
 
 Both are converted to **16 kHz mono float32** (Whisper's expected input) using `AVAudioConverter`.
 
-On stop, the two files are mixed sample-by-sample into `<stamp>-mix.wav` (50/50 with simple soft-clipping). The mix is kept for archival; mic and system are kept too because the transcriber needs them separately for speaker tagging.
+On stop, the two files are mixed sample-by-sample into `<stamp>-mix.wav` (mic×0.7 + system×0.7, hard-clipped to ±1.0). **The mix is what gets transcribed.**
 
-`Transcriber` runs WhisperKit twice:
+**Transcription is a single, untagged pass.** `Transcriber.transcribe(recording:)` runs WhisperKit **once** on `mix.wav` and produces a flat, chronological transcript with `speaker == nil` on every segment — no You/Others labels. It strips Whisper's special tokens (`<|...|>`) via regex and drops hallucinations / non-speech tags (see `isWhisperHallucination`).
 
-1. On `mic.wav`, tagging every segment as `Speaker.you`
-2. On `system.wav`, tagging every segment as `Speaker.others`
+**Why single-pass, not speaker-tagged** (decided 2026-06-01, at the user's request): the original design ran WhisperKit twice (mic→"You", system→"Others") and merged. That was the source of persistent, compounding problems — on speakers the mic also captures the far-end audio, so the same words were transcribed twice and then mislabeled and fragmented across speakers; the dedup/leakage heuristics meant to clean that up either missed echoes or destroyed real speech. Transcribing the mix once eliminates all of it: every word is captured once, in order. Yappy was never real diarization anyway (it could only ever distinguish "you" from "everyone else," not Alice from Bob), so dropping tags lost little and fixed a lot. The `Speaker` enum and `TranscriptSegment.speaker` remain (now `Speaker?`) only for backward-compatible display of pre-2026-06-01 transcripts; the UI hides the label when `speaker == nil`.
 
-It then merges the two segment streams chronologically and de-duplicates obvious echoes (same text appearing in both within 1 s and matching as prefixes — happens when the user's mic picks up the meeting audio leaking from speakers).
-
-It also strips Whisper's special tokens (`<|startoftranscript|>`, `<|0.00|>`, `<|endoftext|>`, etc.) via regex `<\|[^|<>]*\|>`, and filters known hallucinations (lone "you", "Thanks for watching!", music tags).
-
-**Honest about limits**: This is *not* real diarization. Yappy can distinguish "you" from "everyone else on the call", not Alice from Bob. Two remote speakers will both appear as **Others**. Quality depends on headphone use — without headphones the mic also picks up speakers, leading to dedup work.
-
-**Speaker-leakage gate**: in addition to text-prefix dedup, `Transcriber` builds an RMS energy envelope (one sample per 100 ms, streamed in 10 s chunks) for both mic and system streams, and drops mic segments whose system-stream energy was at least 1.5× higher over the same interval. AEC (`setVoiceProcessingEnabled(true)`) is enabled on the meeting recorder's mic — but **NOT on dictation** (it over-suppresses solo speech).
+Do **not** reintroduce two-stream speaker tagging, the energy-envelope leakage gate (`filterMicLeakage`), or AEC (`setVoiceProcessingEnabled`). Each was tried and removed for destroying transcript content; the history is in *Recent change log* and *Known crashes*.
 
 ## Dictation pipeline
 
@@ -221,7 +214,7 @@ Separate from meeting recording. Push-to-talk only.
 
 **Hold semantics**: tap-to-toggle is intentionally NOT supported. Quick taps record briefly, capture no audio (~4 KB WAV header only), produce empty Whisper output, no paste. The pill appears for ~50 ms then disappears — looks like nothing happened, which is the right behavior. To dictate, hold for at least ~500 ms.
 
-**Why dictation skips AEC**: `AVAudioEngine.inputNode.setVoiceProcessingEnabled(true)` enables AEC + AGC + noise suppression. Useful for meeting recording (mic picks up speaker leakage), but for solo push-to-talk it kills the user's voice signal — Whisper sees silence and outputs "Blank audio". The hallucination filter catches "Blank audio" specifically so it never lands in the text box.
+**Why both flows skip AEC**: `AVAudioEngine.inputNode.setVoiceProcessingEnabled(true)` enables AEC + AGC + noise suppression. In theory it helps meeting recording (mic picks up speaker leakage), but in practice it kills the captured voice signal — Whisper sees near-silence and outputs "Blank audio". It broke dictation first, and it later turned out to be silently emptying meeting transcripts too. Neither flow enables it now; the hallucination filter catches "Blank audio" as a backstop, and meeting leakage is handled by the energy gate in `Transcriber`.
 
 ## Calendar integration
 
@@ -264,9 +257,14 @@ Honor these unless the user explicitly changes their mind.
 
 As of the most recent session:
 
-1. **Recording does not start cleanly.** User reports a permission-prompt loop: clicks Start → macOS prompts for Screen Recording → goes to System Settings → toggle is already ON → returns → still won't record → loops. We've added per-step diagnostic logging to `AudioRecorder.start()`/`startSystemCapture()` that writes to `~/Library/Logs/Yappy/diagnostic.log`. The user has not yet returned the log contents. **Next step** when this resumes: have the user click Start once, then read `cat ~/Library/Logs/Yappy/diagnostic.log` to see exactly which call fails and why. The error classifier now distinguishes genuine permission-denied (SCStreamError code -3801) from other errors (`RecorderError.systemAudioFailed(String)`), so the orange banner will say either "Screen Recording permission is needed..." or the actual underlying error.
-2. **Bundle was renamed Yappy on top of an earlier MeetingScribe codebase** — all references migrated, but if you ever see `meetingscribe` lingering somewhere, it's a leftover.
-3. **The user does not want an Apple Developer ID** so far. This means rebuild → re-prompt is the steady state. Document the recovery dance, don't pretend it's fixable without paid signing.
+1. **System audio ("Others") capture — believed fixed 2026-06-01 (verify).** Two stacked bugs, both now fixed:
+   - **(a) No audio buffers delivered.** The SCStream video config was a degenerate `2x2 @ 1 fps`, which let `startCapture()` succeed but never pumped audio. Fixed by `320x180 @ ~6 fps` + `queueDepth = 6`. The diagnostic log then showed `system audio: first .audio callback received` — delivery confirmed.
+   - **(b) Buffer extraction failed.** With audio finally arriving, the log showed `system audio: pcmBuffer() returned nil` every time. Root cause: ScreenCaptureKit delivers **2-channel NON-INTERLEAVED Float32**, so the `AudioBufferList` needs one buffer per channel. The old `pcmBuffer(from:)` hand-rolled a single-buffer `AudioBufferList` and passed `bufferListSize = MemoryLayout<AudioBufferList>.size` → `CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer` failed with array-too-small, and even on success only copied channel 0. Fixed by replacing the whole extraction with `CMSampleBufferCopyPCMDataIntoAudioBufferList(_:at:frameCount:into:)`, which fills the correctly-shaped buffer list that `AVAudioPCMBuffer` already allocates for the format's channel count. Don't revert to the manual AudioBufferList approach.
+
+   **Verify**: record with audio playing, then `cat ~/Library/Logs/Yappy/diagnostic.log` — the `stop():` line should now show `system=<non-zero> frames`, and the transcript should carry `Others` segments. If `system` is still 0, check whether `pcmBuffer() returned nil` reappears (extraction) or no `first .audio callback` line (delivery).
+2. **Recording-start permission loop — believed resolved (verify).** Earlier the user hit a loop: clicks Start → Screen Recording prompt → Settings shows toggle already ON → still won't record. As of 2026-06-01 the diagnostic log shows clean `startMicCapture() ok` + `startSystemCapture() ok`, so the loop appears cleared once the user grants Screen Recording and relaunches. The per-step diagnostic logging + the -3801 vs other-error classifier remain in place. Re-open if it recurs.
+3. **Bundle was renamed Yappy on top of an earlier MeetingScribe codebase** — all references migrated, but if you ever see `meetingscribe` lingering somewhere, it's a leftover.
+4. **The user does not want an Apple Developer ID** so far. This means rebuild → re-prompt is the steady state. Document the recovery dance, don't pretend it's fixable without paid signing.
 
 ## Known crashes and their fixes (don't reintroduce)
 
@@ -274,7 +272,7 @@ As of the most recent session:
 - **Whisper special tokens leaking into transcript.** Strip via regex `<\|[^|<>]*\|>` in `Transcriber.cleanWhisperText` before saving the segment.
 - **`UNUserNotificationCenter` notifications silently suppressed.** macOS drops local notifications from an app that is currently the active process. Since Yappy is always running as a menu bar app, every `UNUserNotificationCenter.current().add(...)` call was silently discarded — even after adding `UNUserNotificationCenterDelegate` and returning `.banner` in `willPresent`. Fix: replaced entirely with a custom `NSPanel` toast (see *UI conventions — Transcription-complete toast*). Do not reintroduce `UserNotifications`.
 - **WhisperKit model in `~/Documents/huggingface/...` triggered TCC failures on every rebuild.** macOS 14+ has a "Files & Folders" TCC gate on `~/Documents` that's keyed on the binary's cdhash. Ad-hoc signing produces a new cdhash every build, so `~/Documents` access silently revokes — surfaces as `"controlMeta.bin couldn't be removed because you don't have permission"` (and meeting transcription "Model not found"). Fix: `Transcriber` passes an explicit `downloadBase:` pointing at `~/Library/Application Support/Yappy/`, and a one-time `migrateModelIfNeeded` moves any preexisting model out of `~/Documents`. Do not remove the `downloadBase:` parameter or revert the migration.
-- **AEC over-suppressed dictation.** `setVoiceProcessingEnabled(true)` on the dictation input made Whisper see near-silent audio and emit "Blank audio". Fix: do not enable voice processing in `DictationService.start()`. Voice processing IS still used for meeting recording (`AudioRecorder.startMicCapture()`) where speaker leakage is a real concern.
+- **AEC over-suppressed BOTH dictation and meeting recording.** `setVoiceProcessingEnabled(true)` makes Whisper see near-silent audio and emit "Blank audio" → empty transcripts. First found in dictation (fixed 2026-05-28 by not enabling it in `DictationService.start()`). It was left enabled in `AudioRecorder.startMicCapture()` on the assumption that meeting recording needed it for speaker leakage — but on 2026-06-01 it was caught silently emptying the "You" side of meeting transcripts too (a real 40-min meeting transcribed to 0 segments). Fix: do NOT enable voice processing in either flow. Leakage is handled downstream by the energy-envelope gate in `Transcriber.filterMicLeakage`. Do not re-add `setVoiceProcessingEnabled(true)` anywhere.
 - **"Listening…" → "Transcribing…" label clipping.** The pill panel was sized to the initial label's intrinsicContentSize, but updating the text field's stringValue doesn't resize its frame, so the longer "Transcribing…" got truncated to "Transcribir". Fix: in `showDictationPanel`, compute label size off a probe `NSTextField` carrying the longest expected string ("Transcribing…"), use that width regardless of initial text.
 
 ## Maintenance protocol
@@ -296,6 +294,11 @@ If a change affects:
 
 ## Recent change log
 
+- **2026-06-01** — Switched all transcription from `openai_whisper-base.en` to `openai_whisper-large-v3` (single shared model, both meetings and dictation). `base.en` garbled a 20-min two-person Indian-English meeting AND misheard common words in dictation ("alt text"→"all text", "public"→"published") — diagnosed as model capacity, not capture (capture logs clean, large coherent stretches present). (Briefly tried a two-model split — base.en for dictation, large-v3 for meetings, with the meeting model released after each use — but the user wanted top accuracy for dictation too, so collapsed back to one resident `large-v3` preloaded at launch. Resident keeps push-to-talk responsive; on-demand loading of 1.5 GB would stall the first dictation 10–30 s.) Tradeoff: ~1.5 GB resident RAM while Yappy runs. First launch after install pays a one-time ~1.5 GB download. Secondary observation (not yet fixed): mic peak hit 1.1 (clipping) — input gain a touch hot.
+- **2026-06-01** — Switched meeting transcription to a single, untagged pass over the mixed audio (at the user's request). Was: WhisperKit run twice (mic→"You", system→"Others") + merge/dedup — which mislabeled and duplicated speech on speakers (mic also captures the far end). Now: one WhisperKit pass on `mix.wav`, flat chronological transcript, `speaker == nil`. `TranscriptSegment.speaker` made optional (`Speaker?`) for backward-compatible display of old tagged transcripts; UI/plainText/markdown hide the label when nil. Deleted `mergeSegments`/`textsRoughlyMatch`. README "Features" updated.
+- **2026-06-01** — Removed the energy-envelope speaker-leakage gate. With system audio finally working, it was dropping the user's real speech whenever the other side was louder (a 65 s test dropped 7 of 8 "You" segments — diagnosed via the new `transcribe():` stage log). Deleted `filterMicLeakage`/`energyEnvelope`/`averageRMS`; echo removal now relies solely on the `mergeSegments` text dedup. Also hardened `isWhisperHallucination` to drop any fully bracketed/parenthesized non-speech tag (`[ Silence ]`, `(wind blowing)`, etc.) structurally instead of by exact-string list.
+- **2026-06-01** — Fixed system-audio ("Others") capture, which had NEVER worked (every `system.wav` was a 4 KB empty header). Two stacked bugs: (a) the degenerate `2x2 @ 1 fps` SCStream config never delivered audio buffers → changed to `320x180 @ ~6 fps` + `queueDepth = 6`; (b) `pcmBuffer(from:)` couldn't extract SC's 2-channel non-interleaved Float32 (single-buffer `AudioBufferList` failed array-too-small) → replaced with `CMSampleBufferCopyPCMDataIntoAudioBufferList`. Added one-time diagnostic markers in the `.audio` callback (`first .audio callback received` / `pcmBuffer nil` / `converter nil` / `convert nil`) that pinpointed both. See *Open / active issues #1*.
+- **2026-06-01** — Fixed empty meeting transcripts. Removed `setVoiceProcessingEnabled(true)` (AEC) from `AudioRecorder.startMicCapture` — it was over-suppressing the captured mic to near-silence, so a real 40-min meeting transcribed to 0 segments. Same failure that broke dictation 2026-05-28; now neither flow uses AEC. Leakage is handled solely by the `Transcriber` energy gate. Also added mic/system frame-count diagnostics to `stop()` (logged to `diagnostic.log`) to chase the long-standing empty-`system.wav` issue, now logged as the top *Open / active issue*. Evidence: decrypted transcript store showed every transcript `Others=0`, and all 06-01 meetings `0 segments`.
 - **2026-05-27** — Initial CLAUDE.md created. Captures everything through the disk-cutout menu bar icon design and the still-open recording-start diagnostic loop.
 - **2026-05-27** — Added: transcribing-phase pulse animation, NSPanel toast on completion, meeting countdown in menu bar (first 2 words + `…` + timer), "New" badge on latest transcript, inline editable transcript title. Documented UNUserNotificationCenter suppression gotcha. Added full TCC-reset sequence to the build workflow.
 - **2026-05-28** — AEC + speaker-leakage gate: enabled `setVoiceProcessingEnabled(true)` in `AudioRecorder.startMicCapture` and added an energy-envelope filter in `Transcriber` that drops mic segments whose system-stream energy was clearly higher (1.5× threshold). Reduces false "You" labels when the user isn't on headphones.

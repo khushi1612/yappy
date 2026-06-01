@@ -232,9 +232,11 @@ private struct SegmentRow: View {
                 .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(segment.speaker.displayName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(speakerColor)
+                if let speaker = segment.speaker {
+                    Text(speaker.displayName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(speaker == .you ? Color.accentColor : Color.orange)
+                }
                 Text(segment.text)
                     .font(.system(size: 13))
                     .textSelection(.enabled)
@@ -242,10 +244,6 @@ private struct SegmentRow: View {
             }
             Spacer(minLength: 0)
         }
-    }
-
-    private var speakerColor: Color {
-        segment.speaker == .you ? .accentColor : .orange
     }
 }
 

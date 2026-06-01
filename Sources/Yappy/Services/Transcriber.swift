@@ -17,12 +17,16 @@ enum TranscriberError: LocalizedError {
 actor Transcriber {
     static let shared = Transcriber()
 
+    /// One shared model — `large-v3` (~1.5 GB) — for BOTH meetings and
+    /// dictation. The small `base.en` model misheard common words (e.g.
+    /// "alt text" → "all text", "public" → "published") in dictation and
+    /// produced garbled output on accented multi-speaker meetings. `large-v3`
+    /// is far more accurate. It's preloaded at launch and kept resident so
+    /// push-to-talk dictation stays responsive (loading 1.5 GB on demand would
+    /// add a 10–30 s stall to the first dictation). The RAM cost (~1.5 GB
+    /// resident while Yappy runs) is an accepted tradeoff for accuracy.
     private var pipeline: WhisperKit?
-    /// English-only, ~145 MB, ~3× faster than small on Apple Silicon.
-    /// Optimized for dictation: short single-speaker clips where speed
-    /// matters more than nuance. Drops Slovenian + every other non-English
-    /// language by design.
-    private let modelName = "openai_whisper-base.en"
+    private let modelName = "openai_whisper-large-v3"
 
     /// We deliberately keep the WhisperKit model under Application Support
     /// rather than the HubApi default of ~/Documents/huggingface, because
@@ -40,6 +44,9 @@ actor Transcriber {
 
     private init() {}
 
+    /// Loads the shared model. First call downloads ~1.5 GB into `downloadBase`,
+    /// so it can take a while on a fresh install — that's a one-time cost;
+    /// afterwards it loads from the local cache and is kept resident.
     private func ensurePipeline() async throws -> WhisperKit {
         if let pipeline { return pipeline }
         Self.migrateModelIfNeeded(downloadBase: downloadBase)
@@ -87,45 +94,37 @@ actor Transcriber {
     func transcribe(recording: Recording) async throws -> Transcript {
         let kit = try await ensurePipeline()
 
-        // Run mic and system transcriptions sequentially. WhisperKit serializes
-        // internally on its own queue anyway, so parallelism doesn't help and
-        // makes resource usage spikier.
-        let rawMicSegments: [TranscriptSegment]
-        let sysSegments: [TranscriptSegment]
+        // Single, untagged pass over the MIXED mic+system track. Transcribing
+        // the mix once — rather than mic and system separately and merging by
+        // speaker — is both simpler and far more reliable. Two-stream tagging
+        // mislabeled speech and duplicated it (on speakers the mic also picks
+        // up the far-end audio, so the same words were transcribed twice, then
+        // fragmented across "You"/"Others"). One pass over the mix captures
+        // everyone's words once, in order, with no speaker guessing.
+        let segments: [TranscriptSegment]
         do {
-            rawMicSegments = try await Self.runSegments(kit: kit, audioPath: recording.micURL.path, speaker: .you)
-            sysSegments = try await Self.runSegments(kit: kit, audioPath: recording.systemURL.path, speaker: .others)
+            segments = try await Self.runSegments(kit: kit, audioPath: recording.mixURL.path, speaker: nil)
         } catch {
             throw TranscriberError.transcriptionFailed(error.localizedDescription)
         }
 
-        // Drop mic segments where the system stream was clearly louder over the
-        // same interval — that's speaker leakage the mic picked up, not the
-        // user speaking. Voice-processing AEC handles most of this; this is
-        // the safety net for what AEC misses.
-        let micEnv = Self.energyEnvelope(audioPath: recording.micURL.path)
-        let sysEnv = Self.energyEnvelope(audioPath: recording.systemURL.path)
-        let micSegments = Self.filterMicLeakage(
-            micSegments: rawMicSegments,
-            micEnvelope: micEnv,
-            sysEnvelope: sysEnv
-        )
-
-        let merged = Self.mergeSegments(micSegments + sysSegments)
+        let ordered = segments.sorted { $0.startSeconds < $1.startSeconds }
+        AudioRecorder.debugLog("transcribe(): mix segments=\(ordered.count)")
         let title = recording.meetingTitle ?? Self.defaultTitle(at: recording.startedAt)
         return Transcript(
             title: title,
             createdAt: recording.startedAt,
             durationSeconds: recording.duration,
-            segments: merged,
+            segments: ordered,
             attendees: recording.attendees,
             audioFilename: recording.mixURL.lastPathComponent
         )
     }
 
-    /// Eagerly load the model so the first transcription/dictation isn't
-    /// slowed by initial model load + ANE compile. Safe to call repeatedly —
-    /// subsequent calls are no-ops once the pipeline is cached.
+    /// Eagerly load the shared model at launch so the first dictation/meeting
+    /// isn't slowed by model load + ANE compile. On a fresh install this also
+    /// kicks off the one-time ~1.5 GB download. Runs on a background task from
+    /// AppState, so it doesn't block launch. Safe to call repeatedly.
     func preload() async {
         _ = try? await ensurePipeline()
     }
@@ -159,7 +158,7 @@ actor Transcriber {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func runSegments(kit: WhisperKit, audioPath: String, speaker: Speaker) async throws -> [TranscriptSegment] {
+    private static func runSegments(kit: WhisperKit, audioPath: String, speaker: Speaker?) async throws -> [TranscriptSegment] {
         let results = try await kit.transcribe(audioPath: audioPath)
         var out: [TranscriptSegment] = []
         for r in results {
@@ -190,93 +189,17 @@ actor Transcriber {
             "blank audio", "[blank_audio]", "[blank audio]", "blank_audio"
         ]
         if known.contains(lower) { return true }
+        // Any segment that is entirely a bracketed/parenthesized non-speech
+        // annotation — "[ Silence ]", "[BLANK_AUDIO]", "(wind blowing)", etc.
+        // Whisper emits these on non-speech audio; spacing/casing varies, so
+        // match structurally rather than listing every variant.
+        let trimmed = lower.trimmingCharacters(in: .whitespaces)
+        if (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) ||
+           (trimmed.hasPrefix("(") && trimmed.hasSuffix(")")) {
+            return true
+        }
         if text.count < 2 { return true }
         return false
-    }
-
-    /// Drop near-duplicate echoes between mic and system streams (the mic often
-    /// picks up speaker-side audio when the user isn't on headphones).
-    private static func mergeSegments(_ all: [TranscriptSegment]) -> [TranscriptSegment] {
-        let sorted = all.sorted { $0.startSeconds < $1.startSeconds }
-        var result: [TranscriptSegment] = []
-        for seg in sorted {
-            if let prev = result.last,
-               prev.speaker != seg.speaker,
-               abs(prev.startSeconds - seg.startSeconds) < 1.0,
-               textsRoughlyMatch(prev.text, seg.text) {
-                continue
-            }
-            result.append(seg)
-        }
-        return result
-    }
-
-    private static func textsRoughlyMatch(_ a: String, _ b: String) -> Bool {
-        let ax = a.lowercased().filter { $0.isLetter || $0.isNumber }
-        let bx = b.lowercased().filter { $0.isLetter || $0.isNumber }
-        if ax.isEmpty || bx.isEmpty { return false }
-        if ax.hasPrefix(bx) || bx.hasPrefix(ax) { return true }
-        return false
-    }
-
-    /// One RMS sample per 100 ms of audio, streamed in 10 s chunks so a
-    /// long meeting doesn't load the entire file into memory.
-    private static func energyEnvelope(audioPath: String) -> [Float] {
-        let url = URL(fileURLWithPath: audioPath)
-        guard let file = try? AVAudioFile(forReading: url) else { return [] }
-        let format = file.processingFormat
-        let windowFrames = AVAudioFrameCount(format.sampleRate / 10)
-        let chunkFrames = windowFrames * 100
-        guard windowFrames > 0,
-              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else {
-            return []
-        }
-        var out: [Float] = []
-        out.reserveCapacity(Int(file.length / Int64(windowFrames)) + 1)
-        while file.framePosition < file.length {
-            let want = AVAudioFrameCount(min(Int64(chunkFrames), file.length - file.framePosition))
-            do { try file.read(into: buf, frameCount: want) }
-            catch { break }
-            guard let ptr = buf.floatChannelData?[0] else { break }
-            let n = Int(buf.frameLength)
-            var i = 0
-            while i < n {
-                let end = min(i + Int(windowFrames), n)
-                var sumSq: Float = 0
-                for j in i..<end { sumSq += ptr[j] * ptr[j] }
-                let len = Float(end - i)
-                out.append(len > 0 ? (sumSq / len).squareRoot() : 0)
-                i += Int(windowFrames)
-            }
-        }
-        return out
-    }
-
-    private static func averageRMS(envelope: [Float], startSeconds: Double, endSeconds: Double) -> Float {
-        guard !envelope.isEmpty, endSeconds > startSeconds else { return 0 }
-        let lo = max(0, Int(startSeconds * 10))
-        let hi = min(envelope.count, Int((endSeconds * 10).rounded(.up)))
-        guard lo < hi else { return 0 }
-        var sum: Float = 0
-        for i in lo..<hi { sum += envelope[i] }
-        return sum / Float(hi - lo)
-    }
-
-    /// Threshold is generous (1.5×) — false-positives drop real user speech,
-    /// which is worse than letting some leakage through. With AEC enabled in
-    /// AudioRecorder the mic should rarely have higher energy than system
-    /// during pure leakage anyway.
-    private static func filterMicLeakage(
-        micSegments: [TranscriptSegment],
-        micEnvelope: [Float],
-        sysEnvelope: [Float]
-    ) -> [TranscriptSegment] {
-        guard !sysEnvelope.isEmpty, !micEnvelope.isEmpty else { return micSegments }
-        return micSegments.filter { seg in
-            let micRMS = averageRMS(envelope: micEnvelope, startSeconds: seg.startSeconds, endSeconds: seg.endSeconds)
-            let sysRMS = averageRMS(envelope: sysEnvelope, startSeconds: seg.startSeconds, endSeconds: seg.endSeconds)
-            return sysRMS <= micRMS * 1.5
-        }
     }
 
     private static func defaultTitle(at date: Date) -> String {
