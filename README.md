@@ -211,7 +211,7 @@ The next launch generates a new encryption key and empty stores. Deleted data ca
 | Calendar list is empty | Make sure your Google account is connected in System Settings → Internet Accounts and that Calendar access is granted. Click the ↺ refresh icon. |
 | Dictation hotkey does nothing | Grant Accessibility (System Settings → Privacy & Security → Accessibility), then **quit and relaunch Yappy**. Tail `~/Library/Logs/Yappy/hotkey.log` to see what events the monitor is receiving. |
 | Dictation produces no text | Hold the hotkey for at least half a second while speaking. Quick taps capture no usable audio and the result is silently discarded. |
-| Transcription is very slow | `large-v3` is large and accurate but heavier; it runs on the Apple Neural Engine. The first run after install also downloads ~1.5 GB. If you want speed over accuracy, swap `modelName` in `Sources/Yappy/Services/Transcriber.swift` to a smaller model like `openai_whisper-small.en` or `openai_whisper-base.en`. |
+| Transcription is very slow | `large-v3` is large and accurate but heavier; it runs on the Apple Neural Engine. While it works, Yappy shows live progress ("Transcribing 42%" in the menu bar, "window X of N" in the popover) so you can see it's moving. Meetings longer than 30 minutes automatically use a faster model (`large-v3-turbo`) to cut the wait; short meetings and dictation keep `large-v3` for maximum accuracy. The first long meeting downloads the turbo model (~632 MB) once. |
 | Menu bar icon is very faint | The icon is a template image; it renders white on dark menu bars and black on light ones — this is correct behavior. |
 
 Diagnostic logs live at `~/Library/Logs/Yappy/`:
@@ -277,7 +277,7 @@ Yappy/
 
 ## Limitations
 
-- **No real-time transcript** — meeting text appears after you stop recording. Whisper runs as a single batch pass.
+- **No real-time transcript** — meeting text appears after you stop recording. Whisper runs as a single batch pass, with a live progress percentage shown in the menu bar and popover while it works.
 - **No speaker labels** — the transcript is one flat, timestamped stream of everything said. Yappy mixes your mic and the call audio and transcribes once, so it captures everyone's words but doesn't attribute them to individual speakers.
 - **Transcription takes a couple of seconds** — `large-v3` is large and accurate but not instant; expect a short pause after you stop recording or release the dictation key.
 - **Dictation cleanup needs macOS 26+** — Foundation Models is required. On older systems, dictation still works but you get the raw Whisper output.

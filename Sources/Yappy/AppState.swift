@@ -14,6 +14,15 @@ enum DictationPhase: Equatable {
     case transcribing
 }
 
+/// Live transcription progress for a meeting, reported per 30-second Whisper
+/// window. Drives the popover bar + the menu-bar percentage.
+struct TranscriptionProgressInfo: Equatable {
+    var currentWindow: Int
+    var totalWindows: Int
+    var fraction: Double { totalWindows > 0 ? min(1, Double(currentWindow) / Double(totalWindows)) : 0 }
+    var percent: Int { Int((fraction * 100).rounded()) }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     static let shared = AppState()
@@ -24,6 +33,7 @@ final class AppState: ObservableObject {
     @Published var lastError: String?
     @Published var elapsedSeconds: Int = 0
     @Published var newTranscriptID: UUID?
+    @Published var transcriptionProgress: TranscriptionProgressInfo?
 
     @Published var dictationPhase: DictationPhase = .idle
     @Published var dictations: [Dictation] = []
@@ -244,7 +254,12 @@ final class AppState: ObservableObject {
             let finished = try await recorder.stop()
             currentRecording = finished
             phase = .transcribing
-            let transcript = try await Transcriber.shared.transcribe(recording: finished)
+            transcriptionProgress = nil  // indeterminate until the first window lands
+            let transcript = try await Transcriber.shared.transcribe(recording: finished) { current, total in
+                Task { @MainActor in
+                    AppState.shared.transcriptionProgress = .init(currentWindow: current, totalWindows: total)
+                }
+            }
             try TranscriptStore.shared.save(transcript)
             // Wipe the three audio files once the encrypted transcript is on disk.
             for url in [finished.micURL, finished.systemURL, finished.mixURL] {
@@ -252,10 +267,12 @@ final class AppState: ObservableObject {
             }
             transcripts.insert(transcript, at: 0)
             newTranscriptID = transcript.id
+            transcriptionProgress = nil
             phase = .idle
         } catch {
             lastError = error.localizedDescription
             // On failure leave the WAVs in place so the user can retry / inspect.
+            transcriptionProgress = nil
             phase = .idle
         }
     }

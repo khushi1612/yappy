@@ -37,12 +37,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         observePhase()
         observeDictation()
+        observeTranscriptionProgress()
         startMenuBarTimer()
 
         // Pre-warm the Whisper pipeline in the background so the first
         // dictation / transcription doesn't pay the 10-30s model-load cost.
         Task.detached(priority: .utility) {
             await Transcriber.shared.preload()
+        }
+    }
+
+    private func observeTranscriptionProgress() {
+        let state = AppState.shared
+        Task { @MainActor in
+            // The 20 s menuBarTimer is too coarse for a climbing percentage, so
+            // refresh the title every time progress ticks (≈once per window).
+            for await _ in state.$transcriptionProgress.values {
+                self.updateMenuBarText()
+            }
         }
     }
 
@@ -256,10 +268,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateMenuBarText() {
         guard let button = statusItem.button else { return }
 
-        // During recording/transcribing show only the icon.
-        guard case .idle = AppState.shared.phase else {
+        // While transcribing, surface live progress in the title — this is the
+        // glanceable "is it stuck / how far along" signal when the popover is
+        // closed. Recording shows only the icon.
+        switch AppState.shared.phase {
+        case .transcribing:
+            if let p = AppState.shared.transcriptionProgress {
+                button.title = "  Transcribing \(p.percent)%"
+            } else {
+                button.title = "  Transcribing…"
+            }
+            return
+        case .recording:
             button.title = ""
             return
+        case .idle:
+            break
         }
 
         let next = AppState.shared.meetings.first(where: { !$0.isPast })

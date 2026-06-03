@@ -28,6 +28,20 @@ actor Transcriber {
     private var pipeline: WhisperKit?
     private let modelName = "openai_whisper-large-v3"
 
+    /// A second, faster model — `large-v3-turbo` (~632 MB) — used only for
+    /// meetings longer than `longRecordingThreshold`. Turbo is ~5–8× faster
+    /// than `large-v3` with accuracy very close to it (and, unlike `base.en`,
+    /// it does NOT garble accented multi-speaker meetings — that's why the fast
+    /// tier is turbo, not a small model). It is loaded lazily on the first long
+    /// meeting and released immediately after that transcription, so only
+    /// `large-v3` stays resident: long meetings are infrequent, and paying a
+    /// ~5–15 s reload each time is negligible against the minutes saved.
+    private var turboPipeline: WhisperKit?
+    private let turboModelName = "openai_whisper-large-v3_turbo"
+
+    /// Meetings longer than this transcribe with the faster turbo model.
+    private let longRecordingThreshold: TimeInterval = 1800  // 30 minutes
+
     /// We deliberately keep the WhisperKit model under Application Support
     /// rather than the HubApi default of ~/Documents/huggingface, because
     /// macOS 14+ TCC silently revokes ~/Documents access whenever the
@@ -53,6 +67,21 @@ actor Transcriber {
         do {
             let kit = try await WhisperKit(model: modelName, downloadBase: downloadBase)
             pipeline = kit
+            return kit
+        } catch {
+            throw TranscriberError.modelLoadFailed(error.localizedDescription)
+        }
+    }
+
+    /// Loads the faster turbo model for long meetings. Same `downloadBase` as
+    /// the main model (TCC-safe path); the first long meeting pays a one-time
+    /// ~632 MB download. Deliberately NOT preloaded — it's loaded on demand and
+    /// released right after use (see `transcribe(recording:onProgress:)`).
+    private func ensureTurboPipeline() async throws -> WhisperKit {
+        if let turboPipeline { return turboPipeline }
+        do {
+            let kit = try await WhisperKit(model: turboModelName, downloadBase: downloadBase)
+            turboPipeline = kit
             return kit
         } catch {
             throw TranscriberError.modelLoadFailed(error.localizedDescription)
@@ -91,8 +120,22 @@ actor Transcriber {
         }
     }
 
-    func transcribe(recording: Recording) async throws -> Transcript {
-        let kit = try await ensurePipeline()
+    /// Transcribes a meeting recording. `onProgress` is called as WhisperKit
+    /// advances through the audio, reporting `(currentWindow, totalWindows)`
+    /// where a window is one 30-second slice — drives the popover + menu-bar
+    /// progress display. Long meetings (> `longRecordingThreshold`) use the
+    /// faster turbo model; everything else uses the resident `large-v3`.
+    func transcribe(recording: Recording, onProgress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> Transcript {
+        let useTurbo = recording.duration > longRecordingThreshold
+        let kit = useTurbo ? try await ensureTurboPipeline() : try await ensurePipeline()
+        // Free the ~632 MB turbo model once this long-meeting pass finishes, so
+        // only large-v3 stays resident between transcriptions.
+        defer { if useTurbo { turboPipeline = nil } }
+
+        // Whisper works in fixed 30-second windows; total windows lets the
+        // callback report "window X of N" and a percentage.
+        let totalWindows = max(1, Int((recording.duration / 30.0).rounded(.up)))
+        AudioRecorder.debugLog("transcribe(): model=\(useTurbo ? turboModelName : modelName) duration=\(Int(recording.duration))s windows=\(totalWindows)")
 
         // Single, untagged pass over the MIXED mic+system track. Transcribing
         // the mix once — rather than mic and system separately and merging by
@@ -103,7 +146,13 @@ actor Transcriber {
         // everyone's words once, in order, with no speaker guessing.
         let segments: [TranscriptSegment]
         do {
-            segments = try await Self.runSegments(kit: kit, audioPath: recording.mixURL.path, speaker: nil)
+            segments = try await Self.runSegments(
+                kit: kit,
+                audioPath: recording.mixURL.path,
+                speaker: nil,
+                totalWindows: totalWindows,
+                onProgress: onProgress
+            )
         } catch {
             throw TranscriberError.transcriptionFailed(error.localizedDescription)
         }
@@ -158,8 +207,18 @@ actor Transcriber {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func runSegments(kit: WhisperKit, audioPath: String, speaker: Speaker?) async throws -> [TranscriptSegment] {
-        let results = try await kit.transcribe(audioPath: audioPath)
+    private static func runSegments(
+        kit: WhisperKit,
+        audioPath: String,
+        speaker: Speaker?,
+        totalWindows: Int = 1,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> [TranscriptSegment] {
+        let results: [TranscriptionResult] = try await kit.transcribe(audioPath: audioPath, callback: { progress in
+            // windowId is 0-based and advances one 30-second window at a time.
+            onProgress?(min(totalWindows, progress.windowId + 1), totalWindows)
+            return nil  // nil/true = keep going
+        })
         var out: [TranscriptSegment] = []
         for r in results {
             for seg in r.segments {

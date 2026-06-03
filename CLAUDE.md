@@ -16,7 +16,7 @@ The user is **Khushi Sharma**, a Bloomreach technical writer. This is a personal
 | --- | --- | --- |
 | Language / UI | Swift + SwiftUI + AppKit (NSStatusItem, NSWindow, NSPopover) | Native menu-bar app, best macOS integration |
 | Build | Swift Package + `build.sh` | User does not have Xcode (only Command Line Tools); SPM + a shell script that assembles the `.app` bundle works without it |
-| Transcription | [WhisperKit](https://github.com/argmaxinc/WhisperKit), **single shared model `openai_whisper-large-v3`** (~1.5 GB) for both meetings and dictation | Pure-Swift, runs on Neural Engine. Originally `base.en` (fast, small) — but it misheard common words in dictation ("alt text"→"all text", "public"→"published") and garbled accented multi-speaker meetings. Switched everything to `large-v3` (2026-06-01, at user request) for accuracy. Preloaded at launch and kept resident so push-to-talk dictation stays responsive (on-demand loading of 1.5 GB would stall the first dictation 10–30 s). Accepted tradeoff: ~1.5 GB resident RAM while Yappy runs, and a couple seconds to transcribe each clip. First launch after install pays a one-time ~1.5 GB download. |
+| Transcription | [WhisperKit](https://github.com/argmaxinc/WhisperKit), **single shared model `openai_whisper-large-v3`** (~1.5 GB) for both meetings and dictation | Pure-Swift, runs on Neural Engine. Originally `base.en` (fast, small) — but it misheard common words in dictation ("alt text"→"all text", "public"→"published") and garbled accented multi-speaker meetings. Switched everything to `large-v3` (2026-06-01, at user request) for accuracy. Preloaded at launch and kept resident so push-to-talk dictation stays responsive (on-demand loading of 1.5 GB would stall the first dictation 10–30 s). Accepted tradeoff: ~1.5 GB resident RAM while Yappy runs, and a couple seconds to transcribe each clip. First launch after install pays a one-time ~1.5 GB download. **Long-meeting fast tier (2026-06-03):** meetings longer than 30 min (`longRecordingThreshold`) transcribe with `openai_whisper-large-v3_turbo` (~632 MB, ~5–8× faster, accuracy ≈ large-v3 — chosen over a small model precisely because turbo does NOT reintroduce the accented-meeting garbling that sank `base.en`). Turbo is lazy-loaded on the first long meeting and released right after, so only `large-v3` stays resident. Dictation + short meetings are unchanged. |
 | Whisper model storage | `~/Library/Application Support/Yappy/models/...` via WhisperKit's `downloadBase:` parameter | **Critical**: do NOT use the HubApi default of `~/Documents/huggingface/...` — macOS 14+ TCC silently revokes ~/Documents access on every cdhash change, manifesting as "couldn't be removed because you don't have permission". App Support is outside that gate. See *Known crashes*. |
 | Dictation cleanup | Apple Foundation Models (`LanguageModelSession`) on macOS 26+ | On-device LLM with 5 user-defined rules (grammar, fillers, paragraphs, tone, punctuation). Falls back to raw Whisper text if Apple Intelligence is disabled or call fails. |
 | Dictation paste | Save → swap → ⌘V → restore pasteboard | After dictation, `SystemPaste.paste(_:)` puts cleaned text on the pasteboard, posts a synthetic ⌘V via `CGEvent`, then restores the prior clipboard ~250 ms later. Requires Accessibility (already needed for hotkey). |
@@ -144,6 +144,34 @@ After running this, the user should:
 
 Every rebuild + `cp -R` produces a binary with a different `cdhash`, which has consequences — see next section.
 
+### Distributable / reviewer build (universal zip)
+
+To hand Yappy to someone else (e.g. a reviewer) as a download, produce a **universal** (`arm64` + `x86_64`) ad-hoc-signed `Yappy.app` zipped alongside a plain-text setup guide. The shareable artifact is **`~/Desktop/Yappy.zip`** (~5 MB — the ~1.5 GB model is NOT bundled; it downloads on the recipient's first transcription). The zip unpacks to a `Yappy/` folder containing `Yappy.app` + `READ ME - How to run Yappy.txt`.
+
+**Key gotcha:** `swift build --arch arm64 --arch x86_64` (multi-arch in one invocation) requires full Xcode's `xcbuild`, which this machine doesn't have (Command Line Tools only). So build each arch separately and stitch with `lipo`. Both arches compile fine (WhisperKit ships x86_64 too).
+
+This is **read-only w.r.t. the live app**: build into a temp dir, never `cp` into `/Applications` or overwrite `~/Yappy/Yappy.app`, never run `tccutil`. It does not disturb the installed app or its permissions.
+
+```sh
+cd ~/Yappy
+swift build -c release --arch arm64
+swift build -c release --arch x86_64
+ARM=$(swift build -c release --arch arm64 --show-bin-path)
+X86=$(swift build -c release --arch x86_64 --show-bin-path)
+STAGE=$(mktemp -d); PKG="$STAGE/Yappy"; APP="$PKG/Yappy.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+lipo -create "$ARM/Yappy" "$X86/Yappy" -output "$APP/Contents/MacOS/Yappy"   # -> "x86_64 arm64"
+cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+cp Resources/MenuBarIcon.png "$APP/Contents/Resources/"
+for b in "$ARM"/*.bundle; do cp -R "$b" "$APP/Contents/Resources/"; done   # swift-crypto, swift-transformers bundles
+codesign --force --deep --sign - --entitlements Resources/Yappy.entitlements "$APP"
+# write "$PKG/READ ME - How to run Yappy.txt" (Gatekeeper unquarantine + permission steps + model-download note)
+( cd "$STAGE" && ditto -c -k --keepParent "Yappy" ~/Desktop/Yappy.zip )
+```
+
+The zip is **not** committed to git (binaries don't belong in history). For a shareable link, attach it to a **GitHub Release** instead. Recipient must clear the ad-hoc-signing quarantine (`xattr -dr com.apple.quarantine /Applications/Yappy.app`, or System Settings → Privacy & Security → "Open Anyway"); the README in the zip explains this. A downloaded fixed build does NOT hit the rebuild permission-loop (that was a dev-only artifact of changing cdhashes).
+
 ## Permissions and TCC quirks (important)
 
 Yappy needs four permissions:
@@ -190,7 +218,11 @@ Both are converted to **16 kHz mono float32** (Whisper's expected input) using `
 
 On stop, the two files are mixed sample-by-sample into `<stamp>-mix.wav` (mic×0.7 + system×0.7, hard-clipped to ±1.0). **The mix is what gets transcribed.**
 
-**Transcription is a single, untagged pass.** `Transcriber.transcribe(recording:)` runs WhisperKit **once** on `mix.wav` and produces a flat, chronological transcript with `speaker == nil` on every segment — no You/Others labels. It strips Whisper's special tokens (`<|...|>`) via regex and drops hallucinations / non-speech tags (see `isWhisperHallucination`).
+**Transcription is a single, untagged pass.** `Transcriber.transcribe(recording:onProgress:)` runs WhisperKit **once** on `mix.wav` and produces a flat, chronological transcript with `speaker == nil` on every segment — no You/Others labels. It strips Whisper's special tokens (`<|...|>`) via regex and drops hallucinations / non-speech tags (see `isWhisperHallucination`).
+
+**Progress reporting.** `transcribe(recording:onProgress:)` takes an optional `@Sendable (Int, Int) -> Void` callback reporting `(currentWindow, totalWindows)`, where a window is one 30-second Whisper slice (`totalWindows = ceil(duration / 30)`). It's fed by WhisperKit's per-window `TranscriptionProgress.windowId` (injected by WhisperKit's own `TranscribeTask` callback overload — `totalDecodingWindows - totalDecodingFallbacks` — so it advances reliably in the single-file path). `AppState.stopAndTranscribe` hops each update to the main actor into `@Published transcriptionProgress: TranscriptionProgressInfo?`, which drives the popover's linear `ProgressView` + "window X of N (P%)" label and the live "Transcribing P%" menu-bar title (`AppDelegate.observeTranscriptionProgress` refreshes the title per tick; the 20 s `menuBarTimer` is too coarse). Dictation passes no `onProgress` (it's short), so its pill is unchanged.
+
+**Long-meeting model tiering.** `transcribe` picks the model by `recording.duration`: > `longRecordingThreshold` (1800 s) → `ensureTurboPipeline()` (`large-v3-turbo`, lazy, released via `defer` right after the pass); otherwise the resident `large-v3`. A `transcribe(): model=… windows=…` line goes to `diagnostic.log` so you can confirm which model ran.
 
 **Why single-pass, not speaker-tagged** (decided 2026-06-01, at the user's request): the original design ran WhisperKit twice (mic→"You", system→"Others") and merged. That was the source of persistent, compounding problems — on speakers the mic also captures the far-end audio, so the same words were transcribed twice and then mislabeled and fragmented across speakers; the dedup/leakage heuristics meant to clean that up either missed echoes or destroyed real speech. Transcribing the mix once eliminates all of it: every word is captured once, in order. Yappy was never real diarization anyway (it could only ever distinguish "you" from "everyone else," not Alice from Bob), so dropping tags lost little and fixed a lot. The `Speaker` enum and `TranscriptSegment.speaker` remain (now `Speaker?`) only for backward-compatible display of pre-2026-06-01 transcripts; the UI hides the label when `speaker == nil`.
 
@@ -294,6 +326,9 @@ If a change affects:
 
 ## Recent change log
 
+- **2026-06-03** — Added a long-meeting fast model tier. Meetings longer than 30 min (`Transcriber.longRecordingThreshold`) now transcribe with `openai_whisper-large-v3_turbo` (~632 MB, ~5–8× faster, accuracy ≈ large-v3) via a lazily-loaded `turboPipeline`, released with `defer` immediately after the pass so only `large-v3` stays resident. Short meetings + dictation still use the resident `large-v3` (turbo, not a small model, was chosen specifically so the accented multi-speaker garbling that sank `base.en` doesn't return). First long meeting pays a one-time ~632 MB download; subsequent ones pay a ~5–15 s reload. Prompted by the 49-min meeting that took ~28 min to transcribe.
+- **2026-06-03** — Added live transcription progress. `Transcriber.transcribe(recording:onProgress:)` reports `(currentWindow, totalWindows)` from WhisperKit's per-window `TranscriptionProgress.windowId`; `AppState.transcriptionProgress` (`TranscriptionProgressInfo`) drives a linear `ProgressView` + "window X of N (P%)" label in the popover and a live "Transcribing P%" menu-bar title (`AppDelegate.observeTranscriptionProgress`). Dictation is unaffected (no `onProgress`). Fixes the "is it stuck?" black box on long transcriptions. NOTE: streaming/chunked transcription *during* recording (the bigger Granola-style win) was explicitly left out of scope.
+- **2026-06-01** — Documented the distributable/reviewer build: a universal (`arm64`+`x86_64`) ad-hoc-signed `Yappy.app` + `READ ME` text file, zipped to `~/Desktop/Yappy.zip`. Built per-arch + `lipo` (multi-arch `swift build` needs full Xcode's `xcbuild`, unavailable here). Read-only w.r.t. the installed app (temp-dir build, no reinstall/`tccutil`). See *Build / install / relaunch workflow → Distributable / reviewer build*.
 - **2026-06-01** — Switched all transcription from `openai_whisper-base.en` to `openai_whisper-large-v3` (single shared model, both meetings and dictation). `base.en` garbled a 20-min two-person Indian-English meeting AND misheard common words in dictation ("alt text"→"all text", "public"→"published") — diagnosed as model capacity, not capture (capture logs clean, large coherent stretches present). (Briefly tried a two-model split — base.en for dictation, large-v3 for meetings, with the meeting model released after each use — but the user wanted top accuracy for dictation too, so collapsed back to one resident `large-v3` preloaded at launch. Resident keeps push-to-talk responsive; on-demand loading of 1.5 GB would stall the first dictation 10–30 s.) Tradeoff: ~1.5 GB resident RAM while Yappy runs. First launch after install pays a one-time ~1.5 GB download. Secondary observation (not yet fixed): mic peak hit 1.1 (clipping) — input gain a touch hot.
 - **2026-06-01** — Switched meeting transcription to a single, untagged pass over the mixed audio (at the user's request). Was: WhisperKit run twice (mic→"You", system→"Others") + merge/dedup — which mislabeled and duplicated speech on speakers (mic also captures the far end). Now: one WhisperKit pass on `mix.wav`, flat chronological transcript, `speaker == nil`. `TranscriptSegment.speaker` made optional (`Speaker?`) for backward-compatible display of old tagged transcripts; UI/plainText/markdown hide the label when nil. Deleted `mergeSegments`/`textsRoughlyMatch`. README "Features" updated.
 - **2026-06-01** — Removed the energy-envelope speaker-leakage gate. With system audio finally working, it was dropping the user's real speech whenever the other side was louder (a 65 s test dropped 7 of 8 "You" segments — diagnosed via the new `transcribe():` stage log). Deleted `filterMicLeakage`/`energyEnvelope`/`averageRMS`; echo removal now relies solely on the `mergeSegments` text dedup. Also hardened `isWhisperHallucination` to drop any fully bracketed/parenthesized non-speech tag (`[ Silence ]`, `(wind blowing)`, etc.) structurally instead of by exact-string list.

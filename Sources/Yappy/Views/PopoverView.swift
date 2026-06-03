@@ -63,6 +63,16 @@ struct PopoverView: View {
             .tint(buttonTint)
             .disabled(state.phase == .transcribing)
 
+            if state.phase == .transcribing {
+                if let p = state.transcriptionProgress {
+                    ProgressView(value: p.fraction)
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                }
+            }
+
             Text(statusLabel)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -97,7 +107,11 @@ struct PopoverView: View {
         switch state.phase {
         case .idle: return "Click to capture meeting audio."
         case .recording: return "Recording — \(state.elapsedSeconds.mmSS)"
-        case .transcribing: return "Transcribing locally with Whisper…"
+        case .transcribing:
+            if let p = state.transcriptionProgress {
+                return "Transcribing — window \(p.currentWindow) of \(p.totalWindows) (\(p.percent)%)"
+            }
+            return "Transcribing locally with Whisper…"
         }
     }
 
